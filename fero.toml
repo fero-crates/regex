@@ -1,0 +1,9 @@
+[package]
+name = "regex"
+version = "0.1.0"
+description = "Regular expression engine with capture groups and replacement"
+license = "MIT"
+repository = "https://github.com/fero-crates/regex"
+authors = ["Fero Contributors"]
+categories = ["text-processing", "parser-implementations"]
+keywords = ["regex", "regexp", "pattern", "search"]

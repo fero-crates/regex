@@ -1,9 +1,8 @@
-//! Regular expressions, as the regex crate.
+//! Regular expression matching, searching, splitting, and replacement.
 //!
-//! The syntax and semantics are RE2's, as in the regex crate and Go's
-//! regexp: there are no backreferences or look-around, so a search takes
-//! time linear in the length of the haystack. Matches are leftmost-first,
-//! as Perl's; positions are byte offsets into the haystack.
+//! The syntax and semantics follow RE2: there are no backreferences or
+//! look-around, so a search takes time linear in the length of the haystack.
+//! Matches are leftmost-first; positions are byte offsets into the haystack.
 //!
 //! The main type is [`Regex`]: [`Regex::new`] compiles a pattern, and its
 //! methods search a haystack ([`is_match`](Regex::is_match),
@@ -11,10 +10,10 @@
 //! forms), split it or replace matches. [`RegexBuilder`] sets flags and
 //! limits; [`RegexSet`] matches several patterns in one pass.
 //!
-//! Where fero differs from the regex crate: a replacement computed by a
-//! closure is passed to [`Regex::replace_all_with`] (and `replace_with`,
-//! `replacen_with`); a group's text is [`Captures::at`] (`&caps[i]` in
-//! Rust) or [`Captures::name`]; there is no `regex::bytes`.
+//! A replacement computed by a closure is passed to
+//! [`Regex::replace_all_with`] (and `replace_with`, `replacen_with`), and a
+//! capture group's text is accessed via [`Captures::at`] or
+//! [`Captures::name`].
 //!
 //! # Examples
 //!
@@ -72,14 +71,10 @@
 //! from Unicode 15.0; case-insensitive matching uses simple case folding.
 
 mod class;
-mod unicode;
 mod compile;
 mod parse;
+mod unicode;
 mod vm;
-
-use compile::Prog;
-use parse::Flags;
-use vm::{Backtrack, NONE, PikeVM};
 
 use std::{
     borrow::Cow,
@@ -87,6 +82,10 @@ use std::{
     str::FromStr,
     sync::{Arc, Mutex},
 };
+
+use compile::Prog;
+use parse::Flags;
+use vm::{Backtrack, NONE, PikeVM};
 
 /// An error compiling a regular expression.
 ///
@@ -115,9 +114,9 @@ impl Display for Error {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
             Error::Syntax(s) => f.write_str(s.as_str()),
-            Error::CompiledTooBig(n) => f.write_fmt(
-                format_args!("Compiled regex exceeds size limit of {} bytes.", n),
-            ),
+            Error::CompiledTooBig(n) => {
+                f.write_fmt(format_args!("Compiled regex exceeds size limit of {} bytes.", n))
+            }
         }
     }
 }

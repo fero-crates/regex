@@ -89,8 +89,8 @@ use vm::{Backtrack, NONE, PikeVM};
 
 /// An error compiling a regular expression.
 ///
-/// Its `Display` is the regex crate's message; for a syntax error, it
-/// shows the pattern with the error's place marked.
+/// For a syntax error, its `Display` output shows the pattern with the
+/// error's location marked.
 ///
 /// # Examples
 ///
@@ -901,9 +901,6 @@ impl Regex {
     /// Replaces every non-overlapping match with what `f` computes from its
     /// groups.
     ///
-    /// The regex crate passes a closure to `replace_all`; fero has a method
-    /// of its own for it.
-    ///
     /// # Examples
     ///
     /// ```
@@ -1138,11 +1135,8 @@ impl<'t> Captures<'t> {
         v.into_iter()
     }
 
-    /// Returns the text of group `i`, or `""` if it did not take part in the
-    /// match.
-    ///
-    /// This is the regex crate's `&caps[i]`, which panics where this
-    /// returns `""`.
+    /// Returns the text of group `i`, or `""` if it did not participate in
+    /// the match.
     ///
     /// # Panics
     ///
@@ -1253,9 +1247,9 @@ impl<'t> Debug for Captures<'t> {
 /// A replacement for the matches of [`Regex::replace`] and the like.
 ///
 /// It is implemented by `&str`, `String`, `&String`, `Cow<str>` (with `$`
-/// group references expanded, see [`Captures::expand`]) and by [`NoExpand`]
-/// (a literal). The regex crate also implements it for closures; fero has
-/// [`Regex::replace_all_with`] and the like for those.
+/// group references expanded, see [`Captures::expand`]), and [`NoExpand`]
+/// (a literal). For closure-based replacement, use
+/// [`Regex::replace_all_with`] and the related `*_with` methods.
 pub trait Replacer {
     /// Appends the replacement of the match with groups `caps` to `dst`.
     fn replace_append(&mut self, caps: &Captures<'_>, dst: &mut String);

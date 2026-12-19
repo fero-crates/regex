@@ -19,7 +19,9 @@ fn show(pat: &str, hay: &str) -> String {
                 s.push(' ');
             }
             match c.get(i) {
-                Some(m) => s.push_str(format!("{},{}", m.start(), m.end()).as_str()),
+                Some(m) => {
+                    std::fmt::write(&mut s, format_args!("{},{}", m.start(), m.end())).unwrap();
+                }
                 None => s.push('-'),
             }
         }

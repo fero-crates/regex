@@ -396,7 +396,7 @@ pub fn compile(hirs: &[Hir], ncap: usize, limit: usize) -> Result<Prog, Error> {
         let mut p = String::new();
         let (_, exact) = literal_prefix(&hirs[0], &mut p);
         prog.prefix.extend_from_slice(p.as_bytes());
-        prog.literal = exact && ncap == 1 && p.len() > 0;
+        prog.literal = exact && ncap == 1 && !p.is_empty();
         let mut best_lit = String::new();
         let mut cur_lit = String::new();
         required_literal(&hirs[0], &mut cur_lit, &mut best_lit);
@@ -536,7 +536,7 @@ fn anchored(h: &Hir) -> bool {
     match h {
         Hir::Look(Look::Start) => true,
         Hir::Capture(sub, _) => anchored(&**sub),
-        Hir::Concat(xs) => xs.len() > 0 && anchored(&xs[0]),
+        Hir::Concat(xs) => !xs.is_empty() && anchored(&xs[0]),
         Hir::Alt(xs) => {
             for x in xs.iter() {
                 if !anchored(x) {

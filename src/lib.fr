@@ -608,7 +608,7 @@ impl Regex {
             }
             return Some((0, req_pos));
         }
-        if p.prefix.len() > 0 {
+        if !p.prefix.is_empty() {
             match vm::find_bytes(b, search_start, b.len(), p.prefix.as_slice()) {
                 Some(pos) => {
                     search_start = pos;
@@ -1974,7 +1974,7 @@ impl RegexSet {
 
     /// Returns `true` if the set has no patterns.
     pub fn is_empty(&self) -> bool {
-        self.inner.pats.len() == 0
+        self.inner.pats.is_empty()
     }
 
     /// Returns the patterns, in the order they were given.
@@ -2005,7 +2005,7 @@ impl RegexSet {
     fn run(&self, haystack: &str, earliest: bool) -> SetMatches {
         let mut m: Vec<bool> = Vec::new();
         m.resize(self.inner.pats.len(), false);
-        if self.inner.pats.len() == 0 {
+        if self.inner.pats.is_empty() {
             return SetMatches { m };
         }
         let mut vm1 = {

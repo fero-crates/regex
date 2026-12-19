@@ -34,7 +34,7 @@ impl CharSet {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.r.len() == 0
+        self.r.is_empty()
     }
 
     pub fn is_all(&self) -> bool {
@@ -166,7 +166,7 @@ impl CharSet {
 
     /// Whether some char of the set is not ASCII.
     pub fn has_non_ascii(&self) -> bool {
-        self.r.len() > 0 && self.r[self.r.len() - 1].1 > 0x7F
+        !self.r.is_empty() && self.r[self.r.len() - 1].1 > 0x7F
     }
 }
 

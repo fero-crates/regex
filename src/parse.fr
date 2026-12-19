@@ -238,7 +238,7 @@ impl<'a> Parser<'a> {
                 _ => items.push(h),
             }
         }
-        if items.len() == 0 {
+        if items.is_empty() {
             return Ok(Hir::Empty);
         }
         if items.len() == 1 {
@@ -453,14 +453,14 @@ impl<'a> Parser<'a> {
             let ok = c == '_'
                 || c.is_ascii_alphabetic()
                 || (c as u32) > 0x7F
-                || (name.len() > 0 && (c.is_ascii_digit() || c == '.' || c == '[' || c == ']'));
+                || (!name.is_empty() && (c.is_ascii_digit() || c == '.' || c == '[' || c == ']'));
             if !ok {
                 return self.err("invalid capture group character", self.pos, self.pos + 1);
             }
             name.push(c);
             self.pos += 1;
         }
-        if name.len() == 0 {
+        if name.is_empty() {
             return self.err("empty capture group name", start, start + 1);
         }
         let end = self.pos;
@@ -493,7 +493,7 @@ impl<'a> Parser<'a> {
                         return self.err("flag negation operator dangling", at - 1, at);
                     }
                     if c == ')' {
-                        if seen.len() == 0 && !negate {
+                        if seen.is_empty() && !negate {
                             return self.err("empty flag group", open, self.pos);
                         }
                         self.flags = f;
@@ -624,7 +624,7 @@ impl<'a> Parser<'a> {
         }
         let mut neg = negated;
         let mut n = name.as_str();
-        if n.starts_with("^") {
+        if n.starts_with('^') {
             neg = !neg;
             n = &n[1..];
         }
@@ -669,7 +669,7 @@ impl<'a> Parser<'a> {
             "start-half" => Ok(Look::WordStartHalf(a)),
             "end-half" => Ok(Look::WordEndHalf(a)),
             _ => {
-                if name.len() == 0 || name.as_bytes()[0].is_ascii_digit() {
+                if name.is_empty() || name.as_bytes()[0].is_ascii_digit() {
                     self.pos = save;
                     return Ok(Look::Word(a));
                 }

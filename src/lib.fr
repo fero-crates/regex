@@ -78,9 +78,13 @@ mod vm;
 
 use std::{
     borrow::Cow,
+    cell::UnsafeCell,
     fmt::{self, Debug, Display, Formatter},
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use compile::Prog;
@@ -140,7 +144,53 @@ impl Debug for Error {
     }
 }
 
-// The search state (reused: a pool per Regex).
+const INLINE_SLOTS: usize = 12;
+
+#[derive(Clone)]
+enum Slots {
+    Inline([usize; INLINE_SLOTS], usize),
+    Heap(Vec<usize>),
+}
+
+impl Slots {
+    #[inline(always)]
+    fn new(n: usize) -> Slots {
+        if n <= INLINE_SLOTS {
+            Slots::Inline([NONE; INLINE_SLOTS], n)
+        } else {
+            let mut v = Vec::with_capacity(n);
+            v.resize(n, NONE);
+            Slots::Heap(v)
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Slots::Inline(_, n) => *n,
+            Slots::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Slots::Inline(a, n) => &a[0..*n],
+            Slots::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    fn as_mut_slice(&mut self) -> &mut [usize] {
+        match self {
+            Slots::Inline(a, n) => &mut a[0..*n],
+            Slots::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+// The search state (reused: a fast single-slot cache + fallback pool per
+// Regex).
 struct Cache {
     vm: PikeVM,
     bt: Backtrack,
@@ -148,11 +198,60 @@ struct Cache {
     slots: Vec<usize>,
 }
 
+struct FastCache {
+    busy: AtomicBool,
+    cell: UnsafeCell<Option<Cache>>,
+}
+
+unsafe impl Sync for FastCache {}
+unsafe impl Send for FastCache {}
+
+struct CacheGuard<'a> {
+    inner: &'a RegexInner,
+    fallback: Option<Box<Cache>>,
+}
+
+impl<'a> CacheGuard<'a> {
+    #[inline(always)]
+    fn get_mut(&mut self) -> &mut Cache {
+        match &mut self.fallback {
+            Some(c) => &mut **c,
+            None => unsafe {
+                match &mut *self.inner.fast.cell.get() {
+                    Some(c) => c,
+                    None => unreachable!(),
+                }
+            },
+        }
+    }
+}
+
+impl<'a> Drop for CacheGuard<'a> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        match self.fallback.take() {
+            Some(c) => {
+                let mut guard = match self.inner.pool.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                if guard.len() < 16 {
+                    guard.push(c);
+                }
+            }
+            None => {
+                self.inner.fast.busy.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
 struct RegexInner {
     pattern: String,
     prog: Prog,
     names: Vec<Option<String>>,
-    pool: Mutex<Vec<Cache>>,
+    fast: FastCache,
+    pool: Mutex<Vec<Box<Cache>>>,
 }
 
 /// A compiled regular expression.
@@ -277,6 +376,10 @@ impl RegexBuilder {
                 pattern: self.pats[0].clone(),
                 prog,
                 names: p.names,
+                fast: FastCache {
+                    busy: AtomicBool::new(false),
+                    cell: UnsafeCell::new(None),
+                },
                 pool: Mutex::new(Vec::new()),
             }),
         })
@@ -422,7 +525,41 @@ impl Regex {
         v.into_iter()
     }
 
-    fn cache(&self) -> Cache {
+    fn new_cache(&self) -> Cache {
+        Cache {
+            vm: PikeVM::new(&self.inner.prog),
+            bt: Backtrack::new(),
+            dfa: LazyDfa::new(self.inner.prog.insts.len()),
+            slots: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn acquire(&self) -> CacheGuard<'_> {
+        if self
+            .inner
+            .fast
+            .busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            let g = CacheGuard {
+                inner: &*self.inner,
+                fallback: None,
+            };
+            let slot = unsafe { &mut *self.inner.fast.cell.get() };
+            if slot.is_none() {
+                *slot = Some(self.new_cache());
+            }
+            return g;
+        }
+        CacheGuard {
+            inner: &*self.inner,
+            fallback: Some(self.take_box_cache()),
+        }
+    }
+
+    fn take_box_cache(&self) -> Box<Cache> {
         let c = {
             let mut guard = match self.inner.pool.lock() {
                 Ok(g) => g,
@@ -432,22 +569,104 @@ impl Regex {
         };
         match c {
             Some(c) => c,
-            None => Cache {
-                vm: PikeVM::new(&self.inner.prog),
-                bt: Backtrack::new(),
-                dfa: LazyDfa::new(self.inner.prog.insts.len()),
-                slots: Vec::new(),
-            },
+            None => Box::new(self.new_cache()),
         }
     }
 
-    fn put(&self, c: Cache) {
+    fn put_box_cache(&self, c: Box<Cache>) {
         let mut guard = match self.inner.pool.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
         if guard.len() < 16 {
             guard.push(c);
+        }
+    }
+
+    #[inline(always)]
+    fn prefilter(p: &Prog, b: &[u8], start: usize) -> Option<(usize, usize)> {
+        let mut search_start = start;
+        let mut req_pos = usize::MAX;
+        if p.anchored {
+            if start > 0 {
+                return None;
+            }
+            let plen = p.prefix.len();
+            if plen > 0 {
+                if b.len() < plen || !unsafe { vm::bytes_eq(b.as_ptr(), p.prefix.as_ptr(), plen) } {
+                    return None;
+                }
+                if p.req_lit.len() == plen {
+                    req_pos = 0;
+                }
+            }
+            if p.req_lit.len() > plen {
+                match vm::find_bytes(b, 0, b.len(), p.req_lit.as_slice()) {
+                    Some(pos) => req_pos = pos,
+                    None => return None,
+                }
+            }
+            return Some((0, req_pos));
+        }
+        if p.prefix.len() > 0 {
+            match vm::find_bytes(b, search_start, b.len(), p.prefix.as_slice()) {
+                Some(pos) => {
+                    search_start = pos;
+                    if p.req_lit.len() == p.prefix.len() {
+                        req_pos = pos;
+                    }
+                }
+                None => return None,
+            }
+        }
+        if p.req_lit.len() > p.prefix.len() {
+            match vm::find_bytes(b, search_start, b.len(), p.req_lit.as_slice()) {
+                Some(pos) => req_pos = pos,
+                None => return None,
+            }
+        }
+        Some((search_start, req_pos))
+    }
+
+    fn search_after(
+        p: &Prog,
+        b: &[u8],
+        mut search_start: usize,
+        req_pos: usize,
+        c: &mut Cache,
+    ) -> Option<(usize, usize)> {
+        if p.dfa_ok {
+            match c.dfa.find_match_from(p, b, search_start, b.len(), req_pos) {
+                DfaRes::NoMatch => return None,
+                DfaRes::MatchFrom(cand) => search_start = cand,
+                DfaRes::Bail => {}
+            }
+        }
+        c.slots.clear();
+        c.slots.push(NONE);
+        c.slots.push(NONE);
+        if p.bt_count * (b.len() - search_start + 1) <= vm::MAX_VISITED {
+            if c.bt
+                .exec_unanchored(p, b, search_start, b.len(), c.slots.as_mut_slice())
+            {
+                Some((c.slots[0], c.slots[1]))
+            } else {
+                None
+            }
+        } else {
+            let r = c.vm.exec(
+                p,
+                b,
+                search_start,
+                b.len(),
+                false,
+                c.slots.as_mut_slice(),
+                false,
+            );
+            match r {
+                Some(_) => Some((c.slots[0], c.slots[1])),
+                None => None,
+            }
         }
     }
 
@@ -463,42 +682,97 @@ impl Regex {
                 None => None,
             };
         }
-        if p.req_lit.len() > 0 && vm::find_bytes(b, start, b.len(), p.req_lit.as_slice()).is_none()
-        {
+        let (search_start, req_pos) = Regex::prefilter(p, b, start)?;
+        let mut g = self.acquire();
+        Regex::search_after(p, b, search_start, req_pos, g.get_mut())
+    }
+
+    fn search_with(
+        &self,
+        b: &[u8],
+        start: usize,
+        cache: &mut Option<Box<Cache>>,
+    ) -> Option<(usize, usize)> {
+        if start > b.len() {
             return None;
         }
-        let mut c = self.cache();
+        let p = &self.inner.prog;
+        if p.literal {
+            return match vm::skip(p, b, start, b.len()) {
+                Some(s) => Some((s, s + p.prefix.len())),
+                None => None,
+            };
+        }
+        let (search_start, req_pos) = Regex::prefilter(p, b, start)?;
+        if cache.is_none() {
+            *cache = Some(self.take_box_cache());
+        }
+        let c: &mut Cache = match cache {
+            Some(b) => &mut **b,
+            None => unreachable!(),
+        };
+        Regex::search_after(p, b, search_start, req_pos, c)
+    }
+
+    fn search_slots_after(
+        p: &Prog,
+        b: &[u8],
+        mut search_start: usize,
+        req_pos: usize,
+        c: &mut Cache,
+    ) -> Option<Slots> {
         if p.dfa_ok {
-            if c.dfa.is_match(p, b, start, b.len()) == DfaRes::NoMatch {
-                self.put(c);
-                return None;
+            match c.dfa.find_match_from(p, b, search_start, b.len(), req_pos) {
+                DfaRes::NoMatch => return None,
+                DfaRes::MatchFrom(cand) => search_start = cand,
+                DfaRes::Bail => {}
             }
+        }
+        if p.bt_count * (b.len() - search_start + 1) <= vm::MAX_VISITED {
+            let mut slots = Slots::new(p.nslots);
+            let ok =
+                c.bt.exec_unanchored(p, b, search_start, b.len(), slots.as_mut_slice());
+            return if ok { Some(slots) } else { None };
         }
         c.slots.clear();
         c.slots.push(NONE);
         c.slots.push(NONE);
-        let out = if p.insts.len() * (b.len() - start + 1) <= vm::MAX_VISITED {
-            if c.bt
-                .exec_unanchored(p, b, start, b.len(), c.slots.as_mut_slice())
-            {
-                Some((c.slots[0], c.slots[1]))
-            } else {
-                None
-            }
-        } else {
-            let r =
-                c.vm.exec(p, b, start, b.len(), false, c.slots.as_mut_slice(), false);
-            match r {
-                Some(_) => Some((c.slots[0], c.slots[1])),
-                None => None,
-            }
+        let r = c.vm.exec(
+            p,
+            b,
+            search_start,
+            b.len(),
+            false,
+            c.slots.as_mut_slice(),
+            false,
+        );
+        let (s, e) = match r {
+            Some(_) => (c.slots[0], c.slots[1]),
+            None => return None,
         };
-        self.put(c);
-        out
+        let mut slots = Slots::new(p.nslots);
+        if p.nslots == 2 {
+            let sl = slots.as_mut_slice();
+            sl[0] = s;
+            sl[1] = e;
+            return Some(slots);
+        }
+        let ok = if p.bt_count * (e - s + 1) <= vm::MAX_VISITED {
+            c.bt.exec(p, b, s, e, slots.as_mut_slice())
+        } else {
+            c.vm.exec(p, b, s, e, true, slots.as_mut_slice(), false)
+                .is_some()
+        };
+        let sl = slots.as_mut_slice();
+        if !ok || sl[0] != s || sl[1] != e {
+            sl[0] = s;
+            sl[1] = e;
+        }
+        Some(slots)
     }
 
     // The slots of the leftmost-first match in b[start..].
-    fn search_slots(&self, b: &[u8], start: usize) -> Option<Vec<usize>> {
+    fn search_slots(&self, b: &[u8], start: usize) -> Option<Slots> {
         if start > b.len() {
             return None;
         }
@@ -506,65 +780,51 @@ impl Regex {
         if p.literal {
             return match vm::skip(p, b, start, b.len()) {
                 Some(s) => {
-                    let mut slots = Vec::with_capacity(2);
-                    slots.push(s);
-                    slots.push(s + p.prefix.len());
+                    let mut slots = Slots::new(2);
+                    let sl = slots.as_mut_slice();
+                    sl[0] = s;
+                    sl[1] = s + p.prefix.len();
                     Some(slots)
                 }
                 None => None,
             };
         }
-        if p.req_lit.len() > 0 && vm::find_bytes(b, start, b.len(), p.req_lit.as_slice()).is_none()
-        {
+        let (search_start, req_pos) = Regex::prefilter(p, b, start)?;
+        let mut g = self.acquire();
+        Regex::search_slots_after(p, b, search_start, req_pos, g.get_mut())
+    }
+
+    fn search_slots_with(
+        &self,
+        b: &[u8],
+        start: usize,
+        cache: &mut Option<Box<Cache>>,
+    ) -> Option<Slots> {
+        if start > b.len() {
             return None;
         }
-        let mut c = self.cache();
-        if p.dfa_ok {
-            if c.dfa.is_match(p, b, start, b.len()) == DfaRes::NoMatch {
-                self.put(c);
-                return None;
-            }
+        let p = &self.inner.prog;
+        if p.literal {
+            return match vm::skip(p, b, start, b.len()) {
+                Some(s) => {
+                    let mut slots = Slots::new(2);
+                    let sl = slots.as_mut_slice();
+                    sl[0] = s;
+                    sl[1] = s + p.prefix.len();
+                    Some(slots)
+                }
+                None => None,
+            };
         }
-        if p.insts.len() * (b.len() - start + 1) <= vm::MAX_VISITED {
-            let mut slots: Vec<usize> = Vec::new();
-            slots.resize(p.nslots, NONE);
-            let ok =
-                c.bt.exec_unanchored(p, b, start, b.len(), slots.as_mut_slice());
-            self.put(c);
-            return if ok { Some(slots) } else { None };
+        let (search_start, req_pos) = Regex::prefilter(p, b, start)?;
+        if cache.is_none() {
+            *cache = Some(self.take_box_cache());
         }
-        c.slots.clear();
-        c.slots.push(NONE);
-        c.slots.push(NONE);
-        let r =
-            c.vm.exec(p, b, start, b.len(), false, c.slots.as_mut_slice(), false);
-        let (s, e) = match r {
-            Some(_) => (c.slots[0], c.slots[1]),
-            None => {
-                self.put(c);
-                return None;
-            }
+        let c: &mut Cache = match cache {
+            Some(b) => &mut **b,
+            None => unreachable!(),
         };
-        let mut slots: Vec<usize> = Vec::new();
-        slots.resize(p.nslots, NONE);
-        if p.nslots == 2 {
-            slots[0] = s;
-            slots[1] = e;
-            self.put(c);
-            return Some(slots);
-        }
-        let ok = if p.insts.len() * (e - s + 1) <= vm::MAX_VISITED {
-            c.bt.exec(p, b, s, e, slots.as_mut_slice())
-        } else {
-            c.vm.exec(p, b, s, e, true, slots.as_mut_slice(), false)
-                .is_some()
-        };
-        self.put(c);
-        if !ok || slots[0] != s || slots[1] != e {
-            slots[0] = s;
-            slots[1] = e;
-        }
-        Some(slots)
+        Regex::search_slots_after(p, b, search_start, req_pos, c)
     }
 
     /// Returns `true` if the regex matches somewhere in the haystack.
@@ -609,30 +869,30 @@ impl Regex {
         if p.literal {
             return vm::skip(p, b, start, b.len()).is_some();
         }
-        if p.req_lit.len() > 0 && vm::find_bytes(b, start, b.len(), p.req_lit.as_slice()).is_none()
-        {
-            return false;
-        }
-        let mut c = self.cache();
+        let (search_start, req_pos) = match Regex::prefilter(p, b, start) {
+            Some(v) => v,
+            None => return false,
+        };
+        let mut g = self.acquire();
+        let c = g.get_mut();
         if p.dfa_ok {
-            match c.dfa.is_match(p, b, start, b.len()) {
-                DfaRes::Match => {
-                    self.put(c);
-                    return true;
-                }
-                DfaRes::NoMatch => {
-                    self.put(c);
-                    return false;
-                }
+            match c.dfa.find_match_from(p, b, search_start, b.len(), req_pos) {
+                DfaRes::MatchFrom(_) => return true,
+                DfaRes::NoMatch => return false,
                 DfaRes::Bail => {}
             }
         }
         c.slots.clear();
-        let r =
-            c.vm.exec(p, b, start, b.len(), false, c.slots.as_mut_slice(), true)
-                .is_some();
-        self.put(c);
-        r
+        c.vm.exec(
+            p,
+            b,
+            search_start,
+            b.len(),
+            false,
+            c.slots.as_mut_slice(),
+            true,
+        )
+        .is_some()
     }
 
     /// Returns the end of the match that ends first, if there is one.
@@ -660,9 +920,10 @@ impl Regex {
         if start > b.len() {
             return None;
         }
-        let mut c = self.cache();
+        let mut g = self.acquire();
+        let c = g.get_mut();
         c.slots.clear();
-        let r = c.vm.exec(
+        c.vm.exec(
             &self.inner.prog,
             b,
             start,
@@ -670,9 +931,7 @@ impl Regex {
             false,
             c.slots.as_mut_slice(),
             true,
-        );
-        self.put(c);
-        r
+        )
     }
 
     /// Returns the leftmost-first match in the haystack, if there is one.
@@ -740,6 +999,7 @@ impl Regex {
             haystack,
             at: 0,
             last: None,
+            cache: None,
         }
     }
 
@@ -799,6 +1059,7 @@ impl Regex {
             haystack,
             at: 0,
             last: None,
+            cache: None,
         }
     }
 
@@ -933,10 +1194,12 @@ impl Regex {
             let mut cur = Some(first);
             while let Some(m) = cur {
                 out.push_str(&haystack[last..m.start]);
-                let mut slots: Vec<usize> = Vec::new();
-                slots.resize(self.inner.prog.nslots, NONE);
-                slots[0] = m.start;
-                slots[1] = m.end;
+                let mut slots = Slots::new(self.inner.prog.nslots);
+                {
+                    let sl = slots.as_mut_slice();
+                    sl[0] = m.start;
+                    sl[1] = m.end;
+                }
                 rep.replace_append(
                     &Captures {
                         haystack,
@@ -1167,18 +1430,19 @@ impl<'t> Debug for Match<'t> {
 #[derive(Clone)]
 pub struct Captures<'t> {
     haystack: &'t str,
-    slots: Vec<usize>,
+    slots: Slots,
     inner: Arc<RegexInner>,
 }
 
 impl<'t> Captures<'t> {
     /// Returns group `i`, if it took part in the match.
     pub fn get(&self, i: usize) -> Option<Match<'t>> {
-        if 2 * i + 1 >= self.slots.len() {
+        let sl = self.slots.as_slice();
+        if 2 * i + 1 >= sl.len() {
             return None;
         }
-        let s = self.slots[2 * i];
-        let e = self.slots[2 * i + 1];
+        let s = sl[2 * i];
+        let e = sl[2 * i + 1];
         if s == NONE || e == NONE {
             return None;
         }
@@ -1441,13 +1705,14 @@ fn next_match(
     haystack: &str,
     at: &mut usize,
     last: &mut Option<usize>,
+    cache: &mut Option<Box<Cache>>,
 ) -> Option<(usize, usize)> {
     let b = haystack.as_bytes();
     loop {
         if *at > b.len() {
             return None;
         }
-        let (s, e) = re.search(b, *at)?;
+        let (s, e) = re.search_with(b, *at, cache)?;
         if s == e && Some(e) == *last {
             // Not the empty match right after the last one: one char on.
             if e >= b.len() {
@@ -1464,19 +1729,45 @@ fn next_match(
 
 /// An iterator over the non-overlapping matches of a regex, made by
 /// [`Regex::find_iter`].
-#[derive(Clone)]
 pub struct Matches<'r, 't> {
     re: &'r Regex,
     haystack: &'t str,
     at: usize,
     last: Option<usize>,
+    cache: Option<Box<Cache>>,
+}
+
+impl<'r, 't> Clone for Matches<'r, 't> {
+    fn clone(&self) -> Matches<'r, 't> {
+        Matches {
+            re: self.re,
+            haystack: self.haystack,
+            at: self.at,
+            last: self.last,
+            cache: None,
+        }
+    }
+}
+
+impl<'r, 't> Drop for Matches<'r, 't> {
+    fn drop(&mut self) {
+        if let Some(c) = self.cache.take() {
+            self.re.put_box_cache(c);
+        }
+    }
 }
 
 impl<'r, 't> Iterator for Matches<'r, 't> {
     type Item = Match<'t>;
 
     fn next(&mut self) -> Option<Match<'t>> {
-        match next_match(self.re, self.haystack, &mut self.at, &mut self.last) {
+        match next_match(
+            self.re,
+            self.haystack,
+            &mut self.at,
+            &mut self.last,
+            &mut self.cache,
+        ) {
             Some((s, e)) => Some(Match {
                 haystack: self.haystack,
                 start: s,
@@ -1489,27 +1780,61 @@ impl<'r, 't> Iterator for Matches<'r, 't> {
 
 /// An iterator over the groups of the non-overlapping matches of a regex,
 /// made by [`Regex::captures_iter`].
-#[derive(Clone)]
 pub struct CaptureMatches<'r, 't> {
     re: &'r Regex,
     haystack: &'t str,
     at: usize,
     last: Option<usize>,
+    cache: Option<Box<Cache>>,
+}
+
+impl<'r, 't> Clone for CaptureMatches<'r, 't> {
+    fn clone(&self) -> CaptureMatches<'r, 't> {
+        CaptureMatches {
+            re: self.re,
+            haystack: self.haystack,
+            at: self.at,
+            last: self.last,
+            cache: None,
+        }
+    }
+}
+
+impl<'r, 't> Drop for CaptureMatches<'r, 't> {
+    fn drop(&mut self) {
+        if let Some(c) = self.cache.take() {
+            self.re.put_box_cache(c);
+        }
+    }
 }
 
 impl<'r, 't> Iterator for CaptureMatches<'r, 't> {
     type Item = Captures<'t>;
 
     fn next(&mut self) -> Option<Captures<'t>> {
-        let (s, _) = next_match(self.re, self.haystack, &mut self.at, &mut self.last)?;
-        // The groups of the match starting at s.
-        match self.re.search_slots(self.haystack.as_bytes(), s) {
-            Some(slots) => Some(Captures {
+        let b = self.haystack.as_bytes();
+        loop {
+            if self.at > b.len() {
+                return None;
+            }
+            let slots = self.re.search_slots_with(b, self.at, &mut self.cache)?;
+            let sl = slots.as_slice();
+            let s = sl[0];
+            let e = sl[1];
+            if s == e && Some(e) == self.last {
+                if e >= b.len() {
+                    return None;
+                }
+                self.at = e + vm::char_len(b, e);
+                continue;
+            }
+            self.at = e;
+            self.last = Some(e);
+            return Some(Captures {
                 haystack: self.haystack,
                 slots,
                 inner: self.re.inner.clone(),
-            }),
-            None => None,
+            });
         }
     }
 }
@@ -1869,3 +2194,109 @@ impl RegexSetBuilder {
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use compile::FirstScan;
+
+    use super::*;
+
+    #[test]
+    fn first_scan_classification() {
+        assert_eq!(
+            Regex::new(r"[0-9]+").unwrap().inner.prog.first_scan,
+            FirstScan::AsciiRange(b'0', b'9')
+        );
+        assert_eq!(
+            Regex::new(r"[A-Z][a-z]+").unwrap().inner.prog.first_scan,
+            FirstScan::AsciiRange(b'A', b'Z')
+        );
+        assert_eq!(
+            Regex::new(r"a[0-9]+").unwrap().inner.prog.first_scan,
+            FirstScan::Single(b'a')
+        );
+        assert_eq!(
+            Regex::new(r"(a|b)[0-9]+").unwrap().inner.prog.first_scan,
+            FirstScan::Pair(b'a', b'b')
+        );
+        assert_eq!(
+            Regex::new(r"(a|b|c)[0-9]+").unwrap().inner.prog.first_scan,
+            FirstScan::Triple(b'a', b'b', b'c')
+        );
+        assert_eq!(
+            Regex::new(r"hello[0-9]+").unwrap().inner.prog.first_scan,
+            FirstScan::Prefix
+        );
+        assert_eq!(
+            Regex::new(r"a*").unwrap().inner.prog.first_scan,
+            FirstScan::Any
+        );
+    }
+
+    #[test]
+    fn dfa_match_from_and_req_lit_edge_cases() {
+        // Non-fresh return to start_st: a*b must still match from index 0, not
+        // 2.
+        let re1 = Regex::new(r"a*b").unwrap();
+        let m1 = re1.find("aab").unwrap();
+        assert_eq!((m1.start(), m1.end()), (0, 3));
+        let m2 = re1.find("xxxaaab").unwrap();
+        assert_eq!((m2.start(), m2.end()), (3, 7));
+
+        // Second req_lit later in the line after first candidate fails.
+        let re2 = Regex::new(
+            r"([0-9]{4}-[0-9]{2}-[0-9]{2}) (INFO|WARN|ERROR) user=([a-z0-9_]+) ms=([0-9]+)",
+        )
+        .unwrap();
+        let hay = "2026-01-01 DEBUG user=alice ms=5 | 2026-02-03 WARN user=bob_42 ms=999 end";
+        let caps = re2.captures(hay).unwrap();
+        assert_eq!(caps.at(1), "2026-02-03");
+        assert_eq!(caps.at(2), "WARN");
+        assert_eq!(caps.at(3), "bob_42");
+        assert_eq!(caps.at(4), "999");
+
+        // Anchored prefix must not match at non-zero offset.
+        let re3 = Regex::new(r"^foo[0-9]+bar").unwrap();
+        assert!(re3.find("xxxfoo12bar").is_none());
+        assert_eq!(re3.find("foo12bar").unwrap().as_str(), "foo12bar");
+    }
+
+    #[test]
+    fn possessive_plus_and_many_groups() {
+        // Non-disjoint [a-z]+b must still backtrack properly.
+        let re_bt = Regex::new(r"([a-z]+)b").unwrap();
+        let c_bt = re_bt.captures("xxaaab").unwrap();
+        assert_eq!(c_bt.at(1), "xxaaa");
+
+        // Many capture groups (> INLINE_SLOTS / 2) exercise Slots::Heap.
+        let re_many = Regex::new(r"(a)(b)(c)(d)(e)(f)(g)(h)").unwrap();
+        let c_many = re_many.captures("zzabcdefghyy").unwrap();
+        assert_eq!(c_many.len(), 9);
+        assert_eq!(c_many.at(0), "abcdefgh");
+        assert_eq!(c_many.at(1), "a");
+        assert_eq!(c_many.at(7), "g");
+        assert_eq!(c_many.at(8), "h");
+    }
+
+    #[test]
+    fn iterators_cache_and_clone() {
+        let re = Regex::new(r"([a-z]+)=([0-9]+)").unwrap();
+        let hay = "a=1 b=22 c=333 d=4444";
+        let mut it = re.find_iter(hay);
+        assert_eq!(it.next().unwrap().as_str(), "a=1");
+        let it_clone = it.clone();
+        let rest1: Vec<&str> = it.map(|m| m.as_str()).collect();
+        let rest2: Vec<&str> = it_clone.map(|m| m.as_str()).collect();
+        assert_eq!(rest1, vec!["b=22", "c=333", "d=4444"]);
+        assert_eq!(rest2, vec!["b=22", "c=333", "d=4444"]);
+
+        let mut cit = re.captures_iter(hay);
+        let first = cit.next().unwrap();
+        assert_eq!((first.at(1), first.at(2)), ("a", "1"));
+        let cit_clone = cit.clone();
+        let pairs1: Vec<(&str, &str)> = cit.map(|c| (c.at(1), c.at(2))).collect();
+        let pairs2: Vec<(&str, &str)> = cit_clone.map(|c| (c.at(1), c.at(2))).collect();
+        assert_eq!(pairs1, vec![("b", "22"), ("c", "333"), ("d", "4444")]);
+        assert_eq!(pairs2, vec![("b", "22"), ("c", "333"), ("d", "4444")]);
+    }
+}

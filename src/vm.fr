@@ -3,7 +3,7 @@
 //! match already found.
 
 use super::{
-    compile::{Inst, Prog},
+    compile::{BT_NO_SLOT, BT_POSSESSIVE_BIT, BT_SLOT_MASK, FirstScan, Inst, Prog},
     parse::Look,
 };
 
@@ -87,41 +87,219 @@ pub fn look(prog: &Prog, l: &Look, b: &[u8], at: usize) -> bool {
     }
 }
 
-/// Fast raw-pointer substring search in `b[start..end]`.
+const LO_BYTES: u64 = 0x0101_0101_0101_0101;
+const HI_BYTES: u64 = 0x8080_8080_8080_8080;
+const ASCII_MASK: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+#[inline(always)]
+fn splat(b: u8) -> u64 {
+    (b as u64) * LO_BYTES
+}
+
+#[inline(always)]
+unsafe fn read_u64(p: *const u8) -> u64 {
+    *(p as *const u64)
+}
+
+#[inline(always)]
+pub unsafe fn bytes_eq(a: *const u8, b: *const u8, n: usize) -> bool {
+    if n >= 8 {
+        let mut k = 0usize;
+        while k + 8 <= n {
+            if read_u64(a.add(k)) != read_u64(b.add(k)) {
+                return false;
+            }
+            k += 8;
+        }
+        return read_u64(a.add(n - 8)) == read_u64(b.add(n - 8));
+    }
+    if n >= 4 {
+        return *(a as *const u32) == *(b as *const u32)
+            && *(a.add(n - 4) as *const u32) == *(b.add(n - 4) as *const u32);
+    }
+    if n >= 2 {
+        return *(a as *const u16) == *(b as *const u16) && *a.add(n - 1) == *b.add(n - 1);
+    }
+    n == 0 || *a == *b
+}
+
+/// 8-byte SWAR search for a single byte `needle` in `b[start..end]`.
+#[inline]
+pub fn find_byte(b: &[u8], start: usize, end: usize, needle: u8) -> Option<usize> {
+    if start >= end {
+        return None;
+    }
+    let bp = b.as_ptr();
+    let rep = splat(needle);
+    let mut i = start;
+    unsafe {
+        while i + 8 <= end {
+            let x = read_u64(bp.add(i)) ^ rep;
+            let m = x.wrapping_sub(LO_BYTES) & !x & HI_BYTES;
+            if m != 0 {
+                return Some(i + (m.trailing_zeros() >> 3) as usize);
+            }
+            i += 8;
+        }
+        while i < end {
+            if *bp.add(i) == needle {
+                return Some(i);
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// 8-byte SWAR search for either `b0` or `b1` in `b[start..end]`.
+#[inline]
+pub fn find_byte2(b: &[u8], start: usize, end: usize, b0: u8, b1: u8) -> Option<usize> {
+    if start >= end {
+        return None;
+    }
+    let bp = b.as_ptr();
+    let r0 = splat(b0);
+    let r1 = splat(b1);
+    let mut i = start;
+    unsafe {
+        while i + 8 <= end {
+            let w = read_u64(bp.add(i));
+            let x0 = w ^ r0;
+            let x1 = w ^ r1;
+            let m =
+                ((x0.wrapping_sub(LO_BYTES) & !x0) | (x1.wrapping_sub(LO_BYTES) & !x1)) & HI_BYTES;
+            if m != 0 {
+                return Some(i + (m.trailing_zeros() >> 3) as usize);
+            }
+            i += 8;
+        }
+        while i < end {
+            let c = *bp.add(i);
+            if c == b0 || c == b1 {
+                return Some(i);
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// 8-byte SWAR search for any of `b0`, `b1`, or `b2` in `b[start..end]`.
+#[inline]
+pub fn find_byte3(b: &[u8], start: usize, end: usize, b0: u8, b1: u8, b2: u8) -> Option<usize> {
+    if start >= end {
+        return None;
+    }
+    let bp = b.as_ptr();
+    let r0 = splat(b0);
+    let r1 = splat(b1);
+    let r2 = splat(b2);
+    let mut i = start;
+    unsafe {
+        while i + 8 <= end {
+            let w = read_u64(bp.add(i));
+            let x0 = w ^ r0;
+            let x1 = w ^ r1;
+            let x2 = w ^ r2;
+            let m = ((x0.wrapping_sub(LO_BYTES) & !x0)
+                | (x1.wrapping_sub(LO_BYTES) & !x1)
+                | (x2.wrapping_sub(LO_BYTES) & !x2))
+                & HI_BYTES;
+            if m != 0 {
+                return Some(i + (m.trailing_zeros() >> 3) as usize);
+            }
+            i += 8;
+        }
+        while i < end {
+            let c = *bp.add(i);
+            if c == b0 || c == b1 || c == b2 {
+                return Some(i);
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Borrow-free 8-byte SWAR search for any byte in ASCII range `lo..=hi`
+/// (`0 <= lo <= hi <= 127`) in `b[start..end]`.
+#[inline]
+pub fn find_ascii_range(b: &[u8], start: usize, end: usize, lo: u8, hi: u8) -> Option<usize> {
+    if start >= end {
+        return None;
+    }
+    let bp = b.as_ptr();
+    let add_lo = splat(128 - lo);
+    let add_hi = splat(127 - hi);
+    let mut i = start;
+    unsafe {
+        while i + 8 <= end {
+            let w = read_u64(bp.add(i));
+            let w7 = w & ASCII_MASK;
+            let ascii = !w & HI_BYTES;
+            let ge_lo = w7.wrapping_add(add_lo);
+            let gt_hi = w7.wrapping_add(add_hi);
+            let m = ascii & ge_lo & !gt_hi;
+            if m != 0 {
+                return Some(i + (m.trailing_zeros() >> 3) as usize);
+            }
+            i += 8;
+        }
+        while i < end {
+            let c = *bp.add(i);
+            if c >= lo && c <= hi {
+                return Some(i);
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Fast 8-byte SWAR substring search in `b[start..end]`.
 pub fn find_bytes(b: &[u8], start: usize, end: usize, needle: &[u8]) -> Option<usize> {
     let n = needle.len();
     if n == 0 {
         return Some(start);
     }
-    if end < start + n {
+    if end < start || end - start < n {
         return None;
     }
-    let bp = b.as_ptr();
     let np = needle.as_ptr();
     let first = unsafe { *np };
-    let last = unsafe { *np.add(n - 1) };
+    if n == 1 {
+        return find_byte(b, start, end, first);
+    }
+    let bp = b.as_ptr();
     let last_off = n - 1;
+    let last = unsafe { *np.add(last_off) };
     let limit = end - n;
     let mut i = start;
     unsafe {
-        if n == 1 {
-            while i <= limit {
-                if *bp.add(i) == first {
-                    return Some(i);
+        if end - start >= last_off + 8 {
+            let swar_end = end - last_off - 8;
+            let rep_first = splat(first);
+            let rep_last = splat(last);
+            while i <= swar_end {
+                let x1 = read_u64(bp.add(i)) ^ rep_first;
+                let x2 = read_u64(bp.add(i + last_off)) ^ rep_last;
+                let m1 = x1.wrapping_sub(LO_BYTES) & !x1;
+                let m2 = x2.wrapping_sub(LO_BYTES) & !x2;
+                let mut hits = m1 & m2 & HI_BYTES;
+                while hits != 0 {
+                    let off = (hits.trailing_zeros() >> 3) as usize;
+                    let pos = i + off;
+                    if bytes_eq(bp.add(pos), np, n) {
+                        return Some(pos);
+                    }
+                    hits &= hits.wrapping_sub(1);
                 }
-                i += 1;
+                i += 8;
             }
-            return None;
         }
         while i <= limit {
-            if *bp.add(i) == first && *bp.add(i + last_off) == last {
-                let mut k = 1usize;
-                while k < last_off && *bp.add(i + k) == *np.add(k) {
-                    k += 1;
-                }
-                if k == last_off {
-                    return Some(i);
-                }
+            if *bp.add(i) == first && *bp.add(i + last_off) == last && bytes_eq(bp.add(i), np, n) {
+                return Some(i);
             }
             i += 1;
         }
@@ -131,27 +309,31 @@ pub fn find_bytes(b: &[u8], start: usize, end: usize, needle: &[u8]) -> Option<u
 
 /// The first position at or after at where a match can start, by the
 /// literal prefix or the possible first bytes; None if there is none.
+#[inline]
 pub fn skip(prog: &Prog, b: &[u8], at: usize, end: usize) -> Option<usize> {
-    let p = &prog.prefix;
-    if p.len() > 0 {
-        return find_bytes(b, at, end, p.as_slice());
-    }
-    let f = &prog.first;
-    if f.len() == 0 {
-        return Some(at);
-    }
-    let bp = b.as_ptr();
-    let fp = f.as_ptr();
-    let mut i = at;
-    unsafe {
-        while i < end {
-            if *fp.add(*bp.add(i) as usize) {
-                return Some(i);
+    match prog.first_scan {
+        FirstScan::Any => Some(at),
+        FirstScan::Empty => None,
+        FirstScan::Prefix => find_bytes(b, at, end, prog.prefix.as_slice()),
+        FirstScan::Single(c0) => find_byte(b, at, end, c0),
+        FirstScan::Pair(c0, c1) => find_byte2(b, at, end, c0, c1),
+        FirstScan::Triple(c0, c1, c2) => find_byte3(b, at, end, c0, c1, c2),
+        FirstScan::AsciiRange(lo, hi) => find_ascii_range(b, at, end, lo, hi),
+        FirstScan::Table => {
+            let bp = b.as_ptr();
+            let fp = prog.first.as_ptr();
+            let mut i = at;
+            unsafe {
+                while i < end {
+                    if *fp.add(*bp.add(i) as usize) {
+                        return Some(i);
+                    }
+                    i += 1;
+                }
             }
-            i += 1;
+            None
         }
     }
-    None
 }
 
 // A sparse set of program counters, with capture slots for each.
@@ -460,7 +642,7 @@ impl Backtrack {
     }
 
     /// The leftmost-first match starting exactly at start and ending by end,
-    /// with its slots; prog.insts.len() * (end - start + 1) must be at most
+    /// with its slots; prog.bt_count * (end - start + 1) must be at most
     /// MAX_VISITED.
     pub fn exec(
         &mut self,
@@ -470,7 +652,7 @@ impl Backtrack {
         end: usize,
         slots: &mut [usize],
     ) -> bool {
-        self.reset_visited(prog.insts.len(), end - start + 1);
+        self.reset_visited(prog.bt_count, end - start + 1);
         for s in 0..slots.len() {
             slots[s] = NONE;
         }
@@ -490,7 +672,7 @@ impl Backtrack {
         if prog.anchored && start > 0 {
             return false;
         }
-        self.reset_visited(prog.insts.len(), end - start + 1);
+        self.reset_visited(prog.bt_count, end - start + 1);
         for s in 0..slots.len() {
             slots[s] = NONE;
         }
@@ -504,7 +686,7 @@ impl Backtrack {
                     Some(p) => at = p,
                     None => break,
                 }
-            } else if prog.first.len() > 0 || prog.prefix.len() > 0 {
+            } else if prog.first_scan != FirstScan::Any {
                 break;
             }
             if self.exec_at(prog, b, start, at, end, slots) {
@@ -518,8 +700,8 @@ impl Backtrack {
         false
     }
 
-    fn reset_visited(&mut self, ninsts: usize, width: usize) {
-        let words = (ninsts * width + 63) / 64;
+    fn reset_visited(&mut self, nslots: usize, width: usize) {
+        let words = (nslots * width + 63) / 64;
         if self.visited.len() < words {
             self.visited.resize(words, 0);
         }
@@ -544,35 +726,44 @@ impl Backtrack {
         let bp = b.as_ptr();
         let vp = self.visited.as_mut_ptr();
         let ip = prog.insts.as_ptr();
+        let sp = prog.bt_slot.as_ptr();
+        let cp = prog.classes.as_ptr();
+        let slp = slots.as_mut_ptr();
+        let mut touched = false;
         self.jobs.clear();
         self.jobs.push(Frame2::Explore(prog.start, start));
         while let Some(job) = self.jobs.pop() {
             let (mut pc, mut at) = match job {
                 Frame2::Explore(pc, at) => (pc, at),
                 Frame2::Restore(slot, v) => {
-                    slots[slot] = v;
+                    unsafe {
+                        *slp.add(slot) = v;
+                    }
                     continue;
                 }
             };
             loop {
-                let key = pc * width + (at - base);
-                let widx = key >> 6;
-                let bit = 1u64 << ((key & 63) as u64);
-                unsafe {
-                    let word = *vp.add(widx);
-                    if word & bit != 0 {
-                        break;
+                let binfo = unsafe { *sp.add(pc) };
+                let bslot = binfo & BT_SLOT_MASK;
+                if bslot != BT_NO_SLOT {
+                    let key = (bslot as usize) * width + (at - base);
+                    let widx = key >> 6;
+                    let bit = 1u64 << ((key & 63) as u64);
+                    unsafe {
+                        let word = *vp.add(widx);
+                        if word & bit != 0 {
+                            break;
+                        }
+                        *vp.add(widx) = word | bit;
                     }
-                    *vp.add(widx) = word | bit;
                 }
                 match unsafe { *ip.add(pc) } {
                     Inst::Char(x) => {
                         if at >= end {
                             break;
                         }
-                        let c0 = unsafe { *bp.add(at) };
-                        if c0 < 0x80 {
-                            if (c0 as u32) != x {
+                        if x < 0x80 {
+                            if (unsafe { *bp.add(at) } as u32) != x {
                                 break;
                             }
                             pc += 1;
@@ -590,20 +781,39 @@ impl Backtrack {
                         if at >= end {
                             break;
                         }
+                        let cls = unsafe { &*cp.add(k) };
                         let c0 = unsafe { *bp.add(at) };
                         if c0 < 0x80 {
-                            if !prog.classes[k].contains(c0 as u32) {
+                            if !cls.contains_ascii(c0) {
                                 break;
                             }
-                            pc += 1;
                             at += 1;
                         } else {
                             let (c, w) = decode(b, at);
-                            if !prog.classes[k].contains(c) {
+                            if !cls.contains(c) {
                                 break;
                             }
-                            pc += 1;
                             at += w;
+                        }
+                        if binfo & BT_POSSESSIVE_BIT != 0 {
+                            while at < end {
+                                let cb = unsafe { *bp.add(at) };
+                                if cb < 0x80 {
+                                    if !cls.contains_ascii(cb) {
+                                        break;
+                                    }
+                                    at += 1;
+                                } else {
+                                    let (c, w) = decode(b, at);
+                                    if !cls.contains(c) {
+                                        break;
+                                    }
+                                    at += w;
+                                }
+                            }
+                            pc += 2;
+                        } else {
+                            pc += 1;
                         }
                     }
                     Inst::Any => {
@@ -632,8 +842,14 @@ impl Backtrack {
                     Inst::Jmp(x) => pc = x,
                     Inst::Save(s) => {
                         if s < ns {
-                            self.jobs.push(Frame2::Restore(s, slots[s]));
-                            slots[s] = at;
+                            if !self.jobs.is_empty() {
+                                self.jobs.push(Frame2::Restore(s, unsafe { *slp.add(s) }));
+                            } else {
+                                touched = true;
+                            }
+                            unsafe {
+                                *slp.add(s) = at;
+                            }
                         }
                         pc += 1;
                     }
@@ -648,6 +864,13 @@ impl Backtrack {
                 }
             }
         }
+        if touched {
+            for s in 0..ns {
+                unsafe {
+                    *slp.add(s) = NONE;
+                }
+            }
+        }
         false
     }
 }
@@ -655,7 +878,8 @@ impl Backtrack {
 /// Outcome of the ASCII-fast Lazy DFA pre-check.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DfaRes {
-    Match,
+    /// A match exists; the leftmost-first match starts at or after this offset.
+    MatchFrom(usize),
     NoMatch,
     Bail,
 }
@@ -664,7 +888,8 @@ const DFA_UNKNOWN: u32 = 0;
 const DFA_DEAD: u32 = 1;
 const DFA_BAIL: u32 = 2;
 const DFA_MATCH_BIT: u32 = 0x8000_0000;
-const DFA_STATE_MASK: u32 = 0x7fff_ffff;
+const DFA_FRESH_BIT: u32 = 0x4000_0000;
+const DFA_STATE_MASK: u32 = 0x3fff_ffff;
 const DFA_MAX_STATES: usize = 512;
 
 /// Unanchored 128-column ASCII Lazy DFA for fast `is_match` and negative
@@ -787,17 +1012,19 @@ impl LazyDfa {
         }
         self.cur.clear();
         let mut is_match = false;
+        let mut any_advanced = false;
         let n = self.states[idx].len();
         for i in 0..n {
             let pc = self.states[idx][i] as usize;
             let ok = match prog.insts[pc] {
                 Inst::Char(x) => c == x,
-                Inst::Class(k) => prog.classes[k].contains(c),
+                Inst::Class(k) => prog.classes[k].contains_ascii(byte),
                 Inst::Any => true,
                 Inst::AnyNoNL => c != 10,
                 _ => false,
             };
             if ok {
+                any_advanced = true;
                 if self.eps_add(prog, pc + 1) {
                     is_match = true;
                 }
@@ -809,54 +1036,277 @@ impl LazyDfa {
         }
         self.cur.sort_unstable();
         let pcs = self.cur.clone();
-        let next = self.intern_state(pcs, is_match);
+        let mut next = self.intern_state(pcs, is_match);
         if next == DFA_BAIL {
             return DFA_BAIL;
+        }
+        if !any_advanced {
+            next |= DFA_FRESH_BIT;
         }
         self.trans[row + (byte as usize)] = next;
         next
     }
 
-    pub fn is_match(&mut self, prog: &Prog, b: &[u8], start: usize, end: usize) -> DfaRes {
+    pub fn find_match_from(
+        &mut self,
+        prog: &Prog,
+        b: &[u8],
+        start: usize,
+        end: usize,
+        req_pos_init: usize,
+    ) -> DfaRes {
         self.ensure_init(prog);
-        let mut st = self.start_state;
-        if st == DFA_BAIL {
+        let st0 = self.start_state;
+        if st0 == DFA_BAIL {
             return DfaRes::Bail;
         }
-        if st & DFA_MATCH_BIT != 0 {
-            return DfaRes::Match;
+        if st0 & DFA_MATCH_BIT != 0 {
+            return DfaRes::MatchFrom(start);
         }
-        let start_st = st;
+        let has_skip = prog.first_scan != FirstScan::Any;
         let bp = b.as_ptr();
+        let mut tp = self.trans.as_ptr();
+        let mut row = (st0 & DFA_STATE_MASK) as usize;
         let mut i = start;
-        while i < end {
-            if st == start_st && prog.first.len() > 0 {
+        let mut cand_start = start;
+        let mut req_pos = req_pos_init;
+        // Start in fresh state: skip to first possible byte before entering hot
+        // loop.
+        if i < end {
+            if has_skip {
                 match skip(prog, b, i, end) {
                     Some(p) => i = p,
                     None => return DfaRes::NoMatch,
                 }
             }
+            if req_pos < i {
+                match find_bytes(b, i, end, prog.req_lit.as_slice()) {
+                    Some(r) => req_pos = r,
+                    None => return DfaRes::NoMatch,
+                }
+            }
+            cand_start = i;
+        }
+        while i < end {
             let c = unsafe { *bp.add(i) };
             if c >= 128 {
                 return DfaRes::Bail;
             }
-            let row = (st & DFA_STATE_MASK) as usize;
-            let mut next = unsafe { *self.trans.as_ptr().add(row + c as usize) };
+            let mut next = unsafe { *tp.add(row + c as usize) };
+            // Hot path: normal non-match, non-fresh cached transition (128 <=
+            // next < DFA_FRESH_BIT).
+            if next.wrapping_sub(128) < 0x3fff_ff80 {
+                row = next as usize;
+                i += 1;
+                continue;
+            }
             if next == DFA_UNKNOWN {
                 next = self.compute_next(prog, row, c);
                 if next == DFA_BAIL {
                     return DfaRes::Bail;
                 }
+                tp = self.trans.as_ptr();
+                if next.wrapping_sub(128) < 0x3fff_ff80 {
+                    row = next as usize;
+                    i += 1;
+                    continue;
+                }
             }
             if next & DFA_MATCH_BIT != 0 {
-                return DfaRes::Match;
+                return DfaRes::MatchFrom(cand_start);
             }
             if next == DFA_DEAD {
                 return DfaRes::NoMatch;
             }
-            st = next;
+            // DFA_FRESH_BIT: all prior threads died on b[i]; restart at i + 1.
+            row = (next & DFA_STATE_MASK) as usize;
             i += 1;
+            if i < end {
+                if has_skip {
+                    match skip(prog, b, i, end) {
+                        Some(p) => i = p,
+                        None => return DfaRes::NoMatch,
+                    }
+                }
+                if req_pos < i {
+                    match find_bytes(b, i, end, prog.req_lit.as_slice()) {
+                        Some(r) => req_pos = r,
+                        None => return DfaRes::NoMatch,
+                    }
+                }
+                cand_start = i;
+            }
         }
         DfaRes::NoMatch
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_bytes_naive(b: &[u8], start: usize, end: usize, needle: &[u8]) -> Option<usize> {
+        let n = needle.len();
+        if n == 0 {
+            return Some(start);
+        }
+        if end < start || end - start < n {
+            return None;
+        }
+        let mut i = start;
+        while i + n <= end {
+            let mut ok = true;
+            for k in 0..n {
+                if b[i + k] != needle[k] {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[test]
+    fn swar_find_bytes_alignments_and_lengths() {
+        let mut buf: Vec<u8> = Vec::new();
+        for n in 0..=32usize {
+            let mut needle: Vec<u8> = Vec::new();
+            for k in 0..n {
+                needle.push(((k * 7 + 3) % 251 + 1) as u8);
+            }
+            for start in 0..=16usize {
+                for pad_before in 0..=16usize {
+                    for pad_after in 0..=9usize {
+                        buf.clear();
+                        buf.resize(start + pad_before + n + pad_after, 0x5Au8);
+                        let pos = start + pad_before;
+                        for k in 0..n {
+                            buf[pos + k] = needle[k];
+                        }
+                        let end = buf.len();
+                        let got = find_bytes(buf.as_slice(), start, end, needle.as_slice());
+                        let exp = find_bytes_naive(buf.as_slice(), start, end, needle.as_slice());
+                        assert_eq!(got, exp);
+                        // Also test mismatch by corrupting middle/last byte
+                        if n > 0 {
+                            buf[pos + n / 2] ^= 0xFF;
+                            let got2 = find_bytes(buf.as_slice(), start, end, needle.as_slice());
+                            let exp2 =
+                                find_bytes_naive(buf.as_slice(), start, end, needle.as_slice());
+                            assert_eq!(got2, exp2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn swar_find_bytes_borrow_false_positive() {
+        // 'a' (0x61) followed by '`' (0x60 = 'a' ^ 1) followed by 'b':
+        // In has_zero_byte(w ^ splat('a')), byte 0 is 0x00 and byte 1 is 0x01,
+        // which propagates a borrow into byte 1; bytes_eq must reject it!
+        let needle = b"ab";
+        for align in 0..=16usize {
+            let mut hay: Vec<u8> = Vec::new();
+            hay.resize(align + 20, b'x');
+            hay[align] = b'a';
+            hay[align + 1] = b'`';
+            hay[align + 2] = b'b';
+            assert_eq!(find_bytes(hay.as_slice(), 0, hay.len(), needle), None);
+            // Put real match right after
+            hay[align + 5] = b'a';
+            hay[align + 6] = b'b';
+            assert_eq!(
+                find_bytes(hay.as_slice(), 0, hay.len(), needle),
+                Some(align + 5)
+            );
+        }
+        // Short haystacks and boundary checks
+        assert_eq!(find_bytes(b"a", 0, 1, b"ab"), None);
+        assert_eq!(find_bytes(b"ab", 1, 2, b"ab"), None);
+        assert_eq!(find_bytes(b"ab", 0, 2, b"ab"), Some(0));
+        assert_eq!(find_bytes(b"", 0, 0, b"a"), None);
+        assert_eq!(find_bytes(b"", 0, 0, b""), Some(0));
+    }
+
+    #[test]
+    fn swar_find_byte_multi() {
+        for align in 0..=16usize {
+            let mut hay: Vec<u8> = Vec::new();
+            hay.resize(align + 18, b'.');
+            assert_eq!(find_byte(hay.as_slice(), 0, hay.len(), b'q'), None);
+            assert_eq!(find_byte2(hay.as_slice(), 0, hay.len(), b'q', b'z'), None);
+            assert_eq!(
+                find_byte3(hay.as_slice(), 0, hay.len(), b'q', b'z', b'9'),
+                None
+            );
+            hay[align + 3] = b'9';
+            assert_eq!(
+                find_byte3(hay.as_slice(), 0, hay.len(), b'q', b'z', b'9'),
+                Some(align + 3)
+            );
+            hay[align + 2] = b'z';
+            assert_eq!(
+                find_byte2(hay.as_slice(), 0, hay.len(), b'q', b'z'),
+                Some(align + 2)
+            );
+            assert_eq!(
+                find_byte3(hay.as_slice(), 0, hay.len(), b'q', b'z', b'9'),
+                Some(align + 2)
+            );
+            hay[align] = b'q';
+            assert_eq!(find_byte(hay.as_slice(), 0, hay.len(), b'q'), Some(align));
+            assert_eq!(
+                find_byte2(hay.as_slice(), 0, hay.len(), b'q', b'z'),
+                Some(align)
+            );
+        }
+    }
+
+    #[test]
+    fn swar_ascii_range_all_256_bytes() {
+        let ranges: [(u8, u8); 8] = [
+            (0, 0),
+            (0, 127),
+            (127, 127),
+            (b'0', b'9'),
+            (b'A', b'Z'),
+            (b'a', b'z'),
+            (1, 126),
+            (63, 64),
+        ];
+        for r in ranges.iter() {
+            let lo = r.0;
+            let hi = r.1;
+            // Pick a guaranteed out-of-range filler byte (0xFF is always >= 128
+            // > hi).
+            let fill: u8 = 0xFF;
+            for bval in 0..=255usize {
+                let byte = bval as u8;
+                let expected_match = byte >= lo && byte <= hi;
+                // Test every position 0..17 inside a 17-byte buffer (covers
+                // full SWAR words + tail)
+                for pos in 0..17usize {
+                    let mut buf: [u8; 17] = [fill; 17];
+                    // Also mix non-matching edge bytes around pos to test
+                    // borrow/carry isolation
+                    if pos > 0 && lo > 0 {
+                        buf[pos - 1] = lo - 1;
+                    }
+                    if pos + 1 < 17 && hi < 127 {
+                        buf[pos + 1] = hi + 1;
+                    }
+                    buf[pos] = byte;
+                    let got = find_ascii_range(&buf, 0, buf.len(), lo, hi);
+                    let exp = if expected_match { Some(pos) } else { None };
+                    assert_eq!(got, exp);
+                }
+            }
+        }
     }
 }

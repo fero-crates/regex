@@ -54,6 +54,15 @@ impl Class {
     }
 
     #[inline(always)]
+    pub fn contains_ascii(&self, c: u8) -> bool {
+        if c < 64 {
+            (self.lo >> (c as u64)) & 1 == 1
+        } else {
+            (self.hi >> ((c - 64) as u64)) & 1 == 1
+        }
+    }
+
+    #[inline(always)]
     pub fn contains(&self, c: u32) -> bool {
         if c < 64 {
             return (self.lo >> (c as u64)) & 1 == 1;
@@ -78,6 +87,35 @@ impl Class {
     }
 }
 
+/// Fast-path hint for scanning candidate match start bytes in `skip()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstScan {
+    /// Any byte can start a match (nullable or all 256 bytes allowed).
+    Any,
+    /// No byte can start a match (unmatchable).
+    Empty,
+    /// Every match starts with `prog.prefix` (`prefix.len() >= 2`).
+    Prefix,
+    /// Exactly 1 byte can start a match.
+    Single(u8),
+    /// Exactly 2 bytes can start a match.
+    Pair(u8, u8),
+    /// Exactly 3 bytes can start a match.
+    Triple(u8, u8, u8),
+    /// Contiguous ASCII byte range `lo..=hi` with `0 <= lo <= hi <= 127`.
+    AsciiRange(u8, u8),
+    /// Fallback to the 256-entry `prog.first` table.
+    Table,
+}
+
+/// Bit in `Prog::bt_slot` marking a possessive greedy `Class+` (`Class(k);
+/// Split(pc, pc+2)`).
+pub const BT_POSSESSIVE_BIT: u32 = 0x8000_0000;
+/// Mask for the visited-bitset slot ID in `Prog::bt_slot`.
+pub const BT_SLOT_MASK: u32 = 0x7fff_ffff;
+/// Sentinel slot ID meaning the instruction does not need a visited bit.
+pub const BT_NO_SLOT: u32 = 0x7fff_ffff;
+
 pub struct Prog {
     pub insts: Vec<Inst>,
     pub classes: Vec<Class>,
@@ -94,8 +132,14 @@ pub struct Prog {
     pub literal: bool,
     /// Whether the byte-oriented ASCII Lazy DFA can be used (single pattern, no Look).
     pub dfa_ok: bool,
-    /// The bytes a match can start with (256 entries), if not all.
+    /// The bytes a match can start with (256 entries), when `first_scan == FirstScan::Table`.
     pub first: Vec<bool>,
+    /// Precomputed fast-scan strategy for `skip()`.
+    pub first_scan: FirstScan,
+    /// Dense visited-bitset slot ID per instruction (`u32::MAX` if in-degree <= 1).
+    pub bt_slot: Vec<u32>,
+    /// Number of instructions with a visited-bitset slot.
+    pub bt_count: usize,
     /// \w, for Unicode word boundaries.
     pub word: CharSet,
     /// Approximate heap size in bytes.
@@ -326,6 +370,9 @@ pub fn compile(hirs: &[Hir], ncap: usize, limit: usize) -> Result<Prog, Error> {
         literal: false,
         dfa_ok: false,
         first: Vec::new(),
+        first_scan: FirstScan::Any,
+        bt_slot: Vec::new(),
+        bt_count: 0,
         word: if c.has_word {
             class::word(true)
         } else {
@@ -370,18 +417,118 @@ pub fn compile(hirs: &[Hir], ncap: usize, limit: usize) -> Result<Prog, Error> {
         }
         prog.dfa_ok = !has_look && !prog.anchored;
     }
-    if !nullable {
+    if prog.prefix.len() == 1 {
+        prog.first_scan = FirstScan::Single(prog.prefix[0]);
+    } else if prog.prefix.len() >= 2 {
+        prog.first_scan = FirstScan::Prefix;
+    } else if !nullable {
         let b = lead_bytes(&first);
-        let mut all = true;
-        for x in b.iter() {
-            if !*x {
-                all = false;
+        let mut cnt: usize = 0;
+        let mut b0: u8 = 0;
+        let mut b1: u8 = 0;
+        let mut b2: u8 = 0;
+        let mut min_b: u8 = 255;
+        let mut max_b: u8 = 0;
+        for i in 0..256usize {
+            if b[i] {
+                let byte = i as u8;
+                if cnt == 0 {
+                    b0 = byte;
+                    min_b = byte;
+                } else if cnt == 1 {
+                    b1 = byte;
+                } else if cnt == 2 {
+                    b2 = byte;
+                }
+                max_b = byte;
+                cnt += 1;
             }
         }
-        if !all {
-            prog.first = b;
+        if cnt == 0 {
+            prog.first_scan = FirstScan::Empty;
+        } else if cnt == 1 {
+            prog.first_scan = FirstScan::Single(b0);
+        } else if cnt == 2 {
+            prog.first_scan = FirstScan::Pair(b0, b1);
+        } else if cnt == 3 {
+            prog.first_scan = FirstScan::Triple(b0, b1, b2);
+        } else if cnt < 256 {
+            if max_b < 128 && cnt == (max_b as usize - min_b as usize + 1) {
+                prog.first_scan = FirstScan::AsciiRange(min_b, max_b);
+            } else {
+                prog.first = b;
+                prog.first_scan = FirstScan::Table;
+            }
         }
     }
+    // Compute dense join-point IDs for bounded backtracking and detect
+    // possessive greedy `Class+` loops (`Class(k); Split(pc, pc+2)` followed
+    // after optional Saves by Match or a disjoint Char).
+    let ninsts = prog.insts.len();
+    let mut indeg: Vec<u32> = Vec::new();
+    indeg.resize(ninsts, 0);
+    if ninsts > 0 {
+        indeg[prog.start] += 1;
+    }
+    for pc in 0..ninsts {
+        match prog.insts[pc] {
+            Inst::Jmp(x) => indeg[x] += 1,
+            Inst::Split(x, y) => {
+                indeg[x] += 1;
+                indeg[y] += 1;
+            }
+            Inst::Match(_) | Inst::Fail => {}
+            _ => {
+                if pc + 1 < ninsts {
+                    indeg[pc + 1] += 1;
+                }
+            }
+        }
+    }
+    let mut possessive: Vec<bool> = Vec::new();
+    possessive.resize(ninsts, false);
+    for pc in 0..ninsts {
+        if pc + 2 < ninsts {
+            if let Inst::Class(k) = prog.insts[pc] {
+                if let Inst::Split(x, y) = prog.insts[pc + 1] {
+                    if x == pc && y == pc + 2 {
+                        let mut t = pc + 2;
+                        while t < ninsts {
+                            if let Inst::Save(_) = prog.insts[t] {
+                                t += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let is_poss = t < ninsts
+                            && match prog.insts[t] {
+                                Inst::Match(_) => true,
+                                Inst::Char(ch) => !prog.classes[k].contains(ch),
+                                _ => false,
+                            };
+                        if is_poss {
+                            possessive[pc] = true;
+                            if indeg[pc] > 0 {
+                                indeg[pc] -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    prog.bt_slot.resize(ninsts, BT_NO_SLOT);
+    let mut bt_count: usize = 0;
+    for pc in 0..ninsts {
+        if pc == prog.start || indeg[pc] >= 2 {
+            prog.bt_slot[pc] = bt_count as u32;
+            bt_count += 1;
+        }
+        if possessive[pc] {
+            prog.bt_slot[pc] |= BT_POSSESSIVE_BIT;
+        }
+    }
+    prog.bt_count = bt_count;
     Ok(prog)
 }
 

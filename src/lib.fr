@@ -85,7 +85,7 @@ use std::{
 
 use compile::Prog;
 use parse::Flags;
-use vm::{Backtrack, NONE, PikeVM};
+use vm::{Backtrack, DfaRes, LazyDfa, NONE, PikeVM};
 
 /// An error compiling a regular expression.
 ///
@@ -144,6 +144,7 @@ impl Debug for Error {
 struct Cache {
     vm: PikeVM,
     bt: Backtrack,
+    dfa: LazyDfa,
     slots: Vec<usize>,
 }
 
@@ -434,6 +435,7 @@ impl Regex {
             None => Cache {
                 vm: PikeVM::new(&self.inner.prog),
                 bt: Backtrack::new(),
+                dfa: LazyDfa::new(self.inner.prog.insts.len()),
                 slots: Vec::new(),
             },
         }
@@ -461,15 +463,35 @@ impl Regex {
                 None => None,
             };
         }
+        if p.req_lit.len() > 0 && vm::find_bytes(b, start, b.len(), p.req_lit.as_slice()).is_none()
+        {
+            return None;
+        }
         let mut c = self.cache();
+        if p.dfa_ok {
+            if c.dfa.is_match(p, b, start, b.len()) == DfaRes::NoMatch {
+                self.put(c);
+                return None;
+            }
+        }
         c.slots.clear();
         c.slots.push(NONE);
         c.slots.push(NONE);
-        let r =
-            c.vm.exec(p, b, start, b.len(), false, c.slots.as_mut_slice(), false);
-        let out = match r {
-            Some(_) => Some((c.slots[0], c.slots[1])),
-            None => None,
+        let out = if p.insts.len() * (b.len() - start + 1) <= vm::MAX_VISITED {
+            if c.bt
+                .exec_unanchored(p, b, start, b.len(), c.slots.as_mut_slice())
+            {
+                Some((c.slots[0], c.slots[1]))
+            } else {
+                None
+            }
+        } else {
+            let r =
+                c.vm.exec(p, b, start, b.len(), false, c.slots.as_mut_slice(), false);
+            match r {
+                Some(_) => Some((c.slots[0], c.slots[1])),
+                None => None,
+            }
         };
         self.put(c);
         out
@@ -477,18 +499,60 @@ impl Regex {
 
     // The slots of the leftmost-first match in b[start..].
     fn search_slots(&self, b: &[u8], start: usize) -> Option<Vec<usize>> {
-        let (s, e) = self.search(b, start)?;
+        if start > b.len() {
+            return None;
+        }
         let p = &self.inner.prog;
+        if p.literal {
+            return match vm::skip(p, b, start, b.len()) {
+                Some(s) => {
+                    let mut slots = Vec::with_capacity(2);
+                    slots.push(s);
+                    slots.push(s + p.prefix.len());
+                    Some(slots)
+                }
+                None => None,
+            };
+        }
+        if p.req_lit.len() > 0 && vm::find_bytes(b, start, b.len(), p.req_lit.as_slice()).is_none()
+        {
+            return None;
+        }
+        let mut c = self.cache();
+        if p.dfa_ok {
+            if c.dfa.is_match(p, b, start, b.len()) == DfaRes::NoMatch {
+                self.put(c);
+                return None;
+            }
+        }
+        if p.insts.len() * (b.len() - start + 1) <= vm::MAX_VISITED {
+            let mut slots: Vec<usize> = Vec::new();
+            slots.resize(p.nslots, NONE);
+            let ok =
+                c.bt.exec_unanchored(p, b, start, b.len(), slots.as_mut_slice());
+            self.put(c);
+            return if ok { Some(slots) } else { None };
+        }
+        c.slots.clear();
+        c.slots.push(NONE);
+        c.slots.push(NONE);
+        let r =
+            c.vm.exec(p, b, start, b.len(), false, c.slots.as_mut_slice(), false);
+        let (s, e) = match r {
+            Some(_) => (c.slots[0], c.slots[1]),
+            None => {
+                self.put(c);
+                return None;
+            }
+        };
         let mut slots: Vec<usize> = Vec::new();
         slots.resize(p.nslots, NONE);
         if p.nslots == 2 {
             slots[0] = s;
             slots[1] = e;
+            self.put(c);
             return Some(slots);
         }
-        let mut c = self.cache();
-        // The groups of the match found: the backtracker when the work is
-        // small, else the Pike VM anchored at its start.
         let ok = if p.insts.len() * (e - s + 1) <= vm::MAX_VISITED {
             c.bt.exec(p, b, s, e, slots.as_mut_slice())
         } else {
@@ -545,7 +609,24 @@ impl Regex {
         if p.literal {
             return vm::skip(p, b, start, b.len()).is_some();
         }
+        if p.req_lit.len() > 0 && vm::find_bytes(b, start, b.len(), p.req_lit.as_slice()).is_none()
+        {
+            return false;
+        }
         let mut c = self.cache();
+        if p.dfa_ok {
+            match c.dfa.is_match(p, b, start, b.len()) {
+                DfaRes::Match => {
+                    self.put(c);
+                    return true;
+                }
+                DfaRes::NoMatch => {
+                    self.put(c);
+                    return false;
+                }
+                DfaRes::Bail => {}
+            }
+        }
         c.slots.clear();
         let r =
             c.vm.exec(p, b, start, b.len(), false, c.slots.as_mut_slice(), true)

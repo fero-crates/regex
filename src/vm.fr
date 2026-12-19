@@ -87,38 +87,68 @@ pub fn look(prog: &Prog, l: &Look, b: &[u8], at: usize) -> bool {
     }
 }
 
-/// The first position at or after at where a match can start, by the
-/// literal prefix or the possible first bytes; None if there is none.
-pub fn skip(prog: &Prog, b: &[u8], at: usize, end: usize) -> Option<usize> {
-    let p = &prog.prefix;
-    if p.len() > 0 {
-        let n = p.len();
-        if end < n {
+/// Fast raw-pointer substring search in `b[start..end]`.
+pub fn find_bytes(b: &[u8], start: usize, end: usize, needle: &[u8]) -> Option<usize> {
+    let n = needle.len();
+    if n == 0 {
+        return Some(start);
+    }
+    if end < start + n {
+        return None;
+    }
+    let bp = b.as_ptr();
+    let np = needle.as_ptr();
+    let first = unsafe { *np };
+    let last = unsafe { *np.add(n - 1) };
+    let last_off = n - 1;
+    let limit = end - n;
+    let mut i = start;
+    unsafe {
+        if n == 1 {
+            while i <= limit {
+                if *bp.add(i) == first {
+                    return Some(i);
+                }
+                i += 1;
+            }
             return None;
         }
-        let first = p[0];
-        let mut i = at;
-        while i + n <= end {
-            if b[i] == first {
-                let mut k = 1;
-                while k < n && b[i + k] == p[k] {
+        while i <= limit {
+            if *bp.add(i) == first && *bp.add(i + last_off) == last {
+                let mut k = 1usize;
+                while k < last_off && *bp.add(i + k) == *np.add(k) {
                     k += 1;
                 }
-                if k == n {
+                if k == last_off {
                     return Some(i);
                 }
             }
             i += 1;
         }
-        return None;
+    }
+    None
+}
+
+/// The first position at or after at where a match can start, by the
+/// literal prefix or the possible first bytes; None if there is none.
+pub fn skip(prog: &Prog, b: &[u8], at: usize, end: usize) -> Option<usize> {
+    let p = &prog.prefix;
+    if p.len() > 0 {
+        return find_bytes(b, at, end, p.as_slice());
     }
     let f = &prog.first;
     if f.len() == 0 {
         return Some(at);
     }
-    for i in at..end {
-        if f[b[i] as usize] {
-            return Some(i);
+    let bp = b.as_ptr();
+    let fp = f.as_ptr();
+    let mut i = at;
+    unsafe {
+        while i < end {
+            if *fp.add(*bp.add(i) as usize) {
+                return Some(i);
+            }
+            i += 1;
         }
     }
     None
@@ -440,22 +470,80 @@ impl Backtrack {
         end: usize,
         slots: &mut [usize],
     ) -> bool {
-        let ns = slots.len();
-        let width = end - start + 1;
-        let words = (prog.insts.len() * width + 63) / 64;
+        self.reset_visited(prog.insts.len(), end - start + 1);
+        for s in 0..slots.len() {
+            slots[s] = NONE;
+        }
+        self.exec_at(prog, b, start, start, end, slots)
+    }
+
+    /// The leftmost-first match anywhere in `b[start..end]` with its slots,
+    /// reusing the visited bitset across start positions (linear worst case).
+    pub fn exec_unanchored(
+        &mut self,
+        prog: &Prog,
+        b: &[u8],
+        start: usize,
+        end: usize,
+        slots: &mut [usize],
+    ) -> bool {
+        if prog.anchored && start > 0 {
+            return false;
+        }
+        self.reset_visited(prog.insts.len(), end - start + 1);
+        for s in 0..slots.len() {
+            slots[s] = NONE;
+        }
+        if prog.anchored {
+            return self.exec_at(prog, b, start, start, end, slots);
+        }
+        let mut at = start;
+        while at <= end {
+            if at < end {
+                match skip(prog, b, at, end) {
+                    Some(p) => at = p,
+                    None => break,
+                }
+            } else if prog.first.len() > 0 || prog.prefix.len() > 0 {
+                break;
+            }
+            if self.exec_at(prog, b, start, at, end, slots) {
+                return true;
+            }
+            if at >= end {
+                break;
+            }
+            at += char_len(b, at);
+        }
+        false
+    }
+
+    fn reset_visited(&mut self, ninsts: usize, width: usize) {
+        let words = (ninsts * width + 63) / 64;
         if self.visited.len() < words {
             self.visited.resize(words, 0);
         }
-        let mut k = 0;
-        while k < words {
-            self.visited[k] = 0;
-            k += 1;
+        if words > 0 {
+            unsafe {
+                std::ptr::write_bytes(self.visited.as_mut_ptr() as *mut u8, 0, words * 8);
+            }
         }
-        let mut s = 0;
-        while s < ns {
-            slots[s] = NONE;
-            s += 1;
-        }
+    }
+
+    fn exec_at(
+        &mut self,
+        prog: &Prog,
+        b: &[u8],
+        base: usize,
+        start: usize,
+        end: usize,
+        slots: &mut [usize],
+    ) -> bool {
+        let ns = slots.len();
+        let width = end - base + 1;
+        let bp = b.as_ptr();
+        let vp = self.visited.as_mut_ptr();
+        let ip = prog.insts.as_ptr();
         self.jobs.clear();
         self.jobs.push(Frame2::Explore(prog.start, start));
         while let Some(job) = self.jobs.pop() {
@@ -467,48 +555,75 @@ impl Backtrack {
                 }
             };
             loop {
-                let key = pc * width + (at - start);
-                let bit = 1u64 << ((key % 64) as u64);
-                if self.visited[key / 64] & bit != 0 {
-                    break;
+                let key = pc * width + (at - base);
+                let widx = key >> 6;
+                let bit = 1u64 << ((key & 63) as u64);
+                unsafe {
+                    let word = *vp.add(widx);
+                    if word & bit != 0 {
+                        break;
+                    }
+                    *vp.add(widx) = word | bit;
                 }
-                self.visited[key / 64] = self.visited[key / 64] | bit;
-                match prog.insts[pc] {
+                match unsafe { *ip.add(pc) } {
                     Inst::Char(x) => {
                         if at >= end {
                             break;
                         }
-                        let (c, w) = decode(b, at);
-                        if c != x {
-                            break;
+                        let c0 = unsafe { *bp.add(at) };
+                        if c0 < 0x80 {
+                            if (c0 as u32) != x {
+                                break;
+                            }
+                            pc += 1;
+                            at += 1;
+                        } else {
+                            let (c, w) = decode(b, at);
+                            if c != x {
+                                break;
+                            }
+                            pc += 1;
+                            at += w;
                         }
-                        pc += 1;
-                        at += w;
                     }
                     Inst::Class(k) => {
                         if at >= end {
                             break;
                         }
-                        let (c, w) = decode(b, at);
-                        if !prog.classes[k].contains(c) {
-                            break;
+                        let c0 = unsafe { *bp.add(at) };
+                        if c0 < 0x80 {
+                            if !prog.classes[k].contains(c0 as u32) {
+                                break;
+                            }
+                            pc += 1;
+                            at += 1;
+                        } else {
+                            let (c, w) = decode(b, at);
+                            if !prog.classes[k].contains(c) {
+                                break;
+                            }
+                            pc += 1;
+                            at += w;
                         }
-                        pc += 1;
-                        at += w;
                     }
                     Inst::Any => {
                         if at >= end {
                             break;
                         }
                         pc += 1;
-                        at += char_len(b, at);
+                        let c0 = unsafe { *bp.add(at) };
+                        at += if c0 < 0x80 { 1 } else { char_len(b, at) };
                     }
                     Inst::AnyNoNL => {
-                        if at >= end || b[at] == b'\n' {
+                        if at >= end {
+                            break;
+                        }
+                        let c0 = unsafe { *bp.add(at) };
+                        if c0 == b'\n' {
                             break;
                         }
                         pc += 1;
-                        at += char_len(b, at);
+                        at += if c0 < 0x80 { 1 } else { char_len(b, at) };
                     }
                     Inst::Split(x, y) => {
                         self.jobs.push(Frame2::Explore(y, at));
@@ -534,5 +649,214 @@ impl Backtrack {
             }
         }
         false
+    }
+}
+
+/// Outcome of the ASCII-fast Lazy DFA pre-check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DfaRes {
+    Match,
+    NoMatch,
+    Bail,
+}
+
+const DFA_UNKNOWN: u32 = 0;
+const DFA_DEAD: u32 = 1;
+const DFA_BAIL: u32 = 2;
+const DFA_MATCH_BIT: u32 = 0x8000_0000;
+const DFA_STATE_MASK: u32 = 0x7fff_ffff;
+const DFA_MAX_STATES: usize = 512;
+
+/// Unanchored 128-column ASCII Lazy DFA for fast `is_match` and negative
+/// rejection. Falls back to `DfaRes::Bail` on any non-ASCII byte (`>= 0x80`) or
+/// state cache overflow.
+pub struct LazyDfa {
+    trans: Vec<u32>,
+    states: Vec<Vec<u32>>,
+    state_map: std::collections::HashMap<Vec<u32>, u32>,
+    start_state: u32,
+    init: bool,
+    seen: Vec<u32>,
+    gen: u32,
+    stack: Vec<usize>,
+    cur: Vec<u32>,
+}
+
+impl LazyDfa {
+    pub fn new(ninsts: usize) -> LazyDfa {
+        let mut seen = Vec::new();
+        seen.resize(ninsts, 0);
+        LazyDfa {
+            trans: Vec::new(),
+            states: Vec::new(),
+            state_map: std::collections::HashMap::new(),
+            start_state: DFA_UNKNOWN,
+            init: false,
+            seen,
+            gen: 0,
+            stack: Vec::new(),
+            cur: Vec::new(),
+        }
+    }
+
+    fn ensure_init(&mut self, prog: &Prog) {
+        if self.init {
+            return;
+        }
+        self.init = true;
+        // Row 0 is unused dummy so valid row offsets are >= 128 (never
+        // colliding with 0/1/2).
+        self.trans.resize(128, DFA_UNKNOWN);
+        self.states.push(Vec::new());
+        self.cur.clear();
+        self.gen += 1;
+        let is_match = self.eps_add(prog, prog.start);
+        self.cur.sort_unstable();
+        let pcs = self.cur.clone();
+        self.start_state = self.intern_state(pcs, is_match);
+    }
+
+    fn eps_add(&mut self, prog: &Prog, pc0: usize) -> bool {
+        let mut matched = false;
+        let g = self.gen;
+        self.stack.clear();
+        self.stack.push(pc0);
+        while let Some(mut pc) = self.stack.pop() {
+            loop {
+                if self.seen[pc] == g {
+                    break;
+                }
+                self.seen[pc] = g;
+                match prog.insts[pc] {
+                    Inst::Jmp(x) => pc = x,
+                    Inst::Split(x, y) => {
+                        self.stack.push(y);
+                        pc = x;
+                    }
+                    Inst::Save(_) => pc += 1,
+                    Inst::Match(_) => {
+                        matched = true;
+                        break;
+                    }
+                    Inst::Fail => break,
+                    _ => {
+                        self.cur.push(pc as u32);
+                        break;
+                    }
+                }
+            }
+        }
+        matched
+    }
+
+    fn intern_state(&mut self, mut pcs: Vec<u32>, is_match: bool) -> u32 {
+        if is_match {
+            pcs.push(u32::MAX);
+        }
+        if let Some(&id) = self.state_map.get(&pcs) {
+            return id;
+        }
+        let idx = self.states.len();
+        if idx >= DFA_MAX_STATES {
+            return DFA_BAIL;
+        }
+        let row = (idx * 128) as u32;
+        let id = if is_match { row | DFA_MATCH_BIT } else { row };
+        if is_match {
+            let mut raw = pcs.clone();
+            raw.pop();
+            self.states.push(raw);
+        } else {
+            self.states.push(pcs.clone());
+        }
+        self.state_map.insert(pcs, id);
+        let new_len = self.trans.len() + 128;
+        self.trans.resize(new_len, DFA_UNKNOWN);
+        id
+    }
+
+    fn compute_next(&mut self, prog: &Prog, row: usize, byte: u8) -> u32 {
+        let idx = row >> 7;
+        let c = byte as u32;
+        self.gen += 1;
+        if self.gen == 0 {
+            for x in self.seen.iter_mut() {
+                *x = 0;
+            }
+            self.gen = 1;
+        }
+        self.cur.clear();
+        let mut is_match = false;
+        let n = self.states[idx].len();
+        for i in 0..n {
+            let pc = self.states[idx][i] as usize;
+            let ok = match prog.insts[pc] {
+                Inst::Char(x) => c == x,
+                Inst::Class(k) => prog.classes[k].contains(c),
+                Inst::Any => true,
+                Inst::AnyNoNL => c != 10,
+                _ => false,
+            };
+            if ok {
+                if self.eps_add(prog, pc + 1) {
+                    is_match = true;
+                }
+            }
+        }
+        // Unanchored: also restart a fresh thread at prog.start on every step.
+        if self.eps_add(prog, prog.start) {
+            is_match = true;
+        }
+        self.cur.sort_unstable();
+        let pcs = self.cur.clone();
+        let next = self.intern_state(pcs, is_match);
+        if next == DFA_BAIL {
+            return DFA_BAIL;
+        }
+        self.trans[row + (byte as usize)] = next;
+        next
+    }
+
+    pub fn is_match(&mut self, prog: &Prog, b: &[u8], start: usize, end: usize) -> DfaRes {
+        self.ensure_init(prog);
+        let mut st = self.start_state;
+        if st == DFA_BAIL {
+            return DfaRes::Bail;
+        }
+        if st & DFA_MATCH_BIT != 0 {
+            return DfaRes::Match;
+        }
+        let start_st = st;
+        let bp = b.as_ptr();
+        let mut i = start;
+        while i < end {
+            if st == start_st && prog.first.len() > 0 {
+                match skip(prog, b, i, end) {
+                    Some(p) => i = p,
+                    None => return DfaRes::NoMatch,
+                }
+            }
+            let c = unsafe { *bp.add(i) };
+            if c >= 128 {
+                return DfaRes::Bail;
+            }
+            let row = (st & DFA_STATE_MASK) as usize;
+            let mut next = unsafe { *self.trans.as_ptr().add(row + c as usize) };
+            if next == DFA_UNKNOWN {
+                next = self.compute_next(prog, row, c);
+                if next == DFA_BAIL {
+                    return DfaRes::Bail;
+                }
+            }
+            if next & DFA_MATCH_BIT != 0 {
+                return DfaRes::Match;
+            }
+            if next == DFA_DEAD {
+                return DfaRes::NoMatch;
+            }
+            st = next;
+            i += 1;
+        }
+        DfaRes::NoMatch
     }
 }

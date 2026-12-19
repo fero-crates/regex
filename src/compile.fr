@@ -53,6 +53,7 @@ impl Class {
         c
     }
 
+    #[inline(always)]
     pub fn contains(&self, c: u32) -> bool {
         if c < 64 {
             return (self.lo >> (c as u64)) & 1 == 1;
@@ -87,8 +88,12 @@ pub struct Prog {
     pub anchored: bool,
     /// Every match starts with these bytes.
     pub prefix: Vec<u8>,
+    /// Longest mandatory literal substring that must occur in every match.
+    pub req_lit: Vec<u8>,
     /// The pattern is exactly the prefix (no groups, no assertions).
     pub literal: bool,
+    /// Whether the byte-oriented ASCII Lazy DFA can be used (single pattern, no Look).
+    pub dfa_ok: bool,
     /// The bytes a match can start with (256 entries), if not all.
     pub first: Vec<bool>,
     /// \w, for Unicode word boundaries.
@@ -317,7 +322,9 @@ pub fn compile(hirs: &[Hir], ncap: usize, limit: usize) -> Result<Prog, Error> {
         nslots: 2 * ncap,
         anchored: n > 0,
         prefix: Vec::new(),
+        req_lit: Vec::new(),
         literal: false,
+        dfa_ok: false,
         first: Vec::new(),
         word: if c.has_word {
             class::word(true)
@@ -343,6 +350,25 @@ pub fn compile(hirs: &[Hir], ncap: usize, limit: usize) -> Result<Prog, Error> {
         let (_, exact) = literal_prefix(&hirs[0], &mut p);
         prog.prefix.extend_from_slice(p.as_bytes());
         prog.literal = exact && ncap == 1 && p.len() > 0;
+        let mut best_lit = String::new();
+        let mut cur_lit = String::new();
+        required_literal(&hirs[0], &mut cur_lit, &mut best_lit);
+        if cur_lit.len() > best_lit.len() {
+            best_lit = cur_lit;
+        }
+        if best_lit.len() >= 2 && best_lit.len() > prog.prefix.len() {
+            prog.req_lit.extend_from_slice(best_lit.as_bytes());
+        } else if prog.prefix.len() >= 1 {
+            prog.req_lit.extend_from_slice(prog.prefix.as_slice());
+        }
+        let mut has_look = false;
+        for inst in prog.insts.iter() {
+            if let Inst::Look(_) = inst {
+                has_look = true;
+                break;
+            }
+        }
+        prog.dfa_ok = !has_look && !prog.anchored;
     }
     if !nullable {
         let b = lead_bytes(&first);
@@ -373,6 +399,56 @@ fn anchored(h: &Hir) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+// Collects the longest mandatory literal substring present in every match of h.
+fn required_literal(h: &Hir, cur: &mut String, best: &mut String) {
+    match h {
+        Hir::Empty | Hir::Look(_) => {}
+        Hir::Lit(c) => {
+            cur.push(char::from_u32(*c).unwrap());
+        }
+        Hir::Class(s) => match s.single() {
+            Some(c) => cur.push(char::from_u32(c).unwrap()),
+            None => {
+                if cur.len() > best.len() {
+                    best.clear();
+                    best.push_str(cur.as_str());
+                }
+                cur.clear();
+            }
+        },
+        Hir::Capture(sub, _) => {
+            required_literal(&**sub, cur, best);
+        }
+        Hir::Concat(xs) => {
+            for x in xs.iter() {
+                required_literal(x, cur, best);
+            }
+        }
+        Hir::Repeat(sub, min, _, _) => {
+            if cur.len() > best.len() {
+                best.clear();
+                best.push_str(cur.as_str());
+            }
+            cur.clear();
+            if *min > 0 {
+                let mut inner = String::new();
+                required_literal(&**sub, &mut inner, best);
+                if inner.len() > best.len() {
+                    best.clear();
+                    best.push_str(inner.as_str());
+                }
+            }
+        }
+        Hir::Alt(_) => {
+            if cur.len() > best.len() {
+                best.clear();
+                best.push_str(cur.as_str());
+            }
+            cur.clear();
+        }
     }
 }
 

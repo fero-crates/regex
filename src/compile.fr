@@ -8,7 +8,7 @@ use super::{
 };
 
 #[derive(Clone, Copy, Debug)]
-pub enum Inst {
+pub(crate) enum Inst {
     /// A match of the pattern with this index (always 0 but in a RegexSet).
     Match(usize),
     Char(u32),
@@ -24,7 +24,7 @@ pub enum Inst {
 }
 
 /// A class as flat (lo, hi) pairs, with a bitmap for ASCII.
-pub struct Class {
+pub(crate) struct Class {
     r: Vec<u32>,
     lo: u64,
     hi: u64,
@@ -54,7 +54,7 @@ impl Class {
     }
 
     #[inline(always)]
-    pub fn contains_ascii(&self, c: u8) -> bool {
+    pub(crate) fn contains_ascii(&self, c: u8) -> bool {
         if c < 64 {
             (self.lo >> (c as u64)) & 1 == 1
         } else {
@@ -63,7 +63,7 @@ impl Class {
     }
 
     #[inline(always)]
-    pub fn contains(&self, c: u32) -> bool {
+    pub(crate) fn contains(&self, c: u32) -> bool {
         if c < 64 {
             return (self.lo >> (c as u64)) & 1 == 1;
         }
@@ -89,7 +89,7 @@ impl Class {
 
 /// Fast-path hint for scanning candidate match start bytes in `skip()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FirstScan {
+pub(crate) enum FirstScan {
     /// Any byte can start a match (nullable or all 256 bytes allowed).
     Any,
     /// No byte can start a match (unmatchable).
@@ -110,40 +110,40 @@ pub enum FirstScan {
 
 /// Bit in `Prog::bt_slot` marking a possessive greedy `Class+` (`Class(k);
 /// Split(pc, pc+2)`).
-pub const BT_POSSESSIVE_BIT: u32 = 0x8000_0000;
+pub(crate) const BT_POSSESSIVE_BIT: u32 = 0x8000_0000;
 /// Mask for the visited-bitset slot ID in `Prog::bt_slot`.
-pub const BT_SLOT_MASK: u32 = 0x7fff_ffff;
+pub(crate) const BT_SLOT_MASK: u32 = 0x7fff_ffff;
 /// Sentinel slot ID meaning the instruction does not need a visited bit.
-pub const BT_NO_SLOT: u32 = 0x7fff_ffff;
+pub(crate) const BT_NO_SLOT: u32 = 0x7fff_ffff;
 
-pub struct Prog {
-    pub insts: Vec<Inst>,
-    pub classes: Vec<Class>,
-    pub start: usize,
+pub(crate) struct Prog {
+    pub(crate) insts: Vec<Inst>,
+    pub(crate) classes: Vec<Class>,
+    pub(crate) start: usize,
     /// Two slots for each capture group, group 0 included.
-    pub nslots: usize,
+    pub(crate) nslots: usize,
     /// Every match starts at the start of the haystack.
-    pub anchored: bool,
+    pub(crate) anchored: bool,
     /// Every match starts with these bytes.
-    pub prefix: Vec<u8>,
+    pub(crate) prefix: Vec<u8>,
     /// Longest mandatory literal substring that must occur in every match.
-    pub req_lit: Vec<u8>,
+    pub(crate) req_lit: Vec<u8>,
     /// The pattern is exactly the prefix (no groups, no assertions).
-    pub literal: bool,
+    pub(crate) literal: bool,
     /// Whether the byte-oriented ASCII Lazy DFA can be used (single pattern, no Look).
-    pub dfa_ok: bool,
+    pub(crate) dfa_ok: bool,
     /// The bytes a match can start with (256 entries), when `first_scan == FirstScan::Table`.
-    pub first: Vec<bool>,
+    pub(crate) first: Vec<bool>,
     /// Precomputed fast-scan strategy for `skip()`.
-    pub first_scan: FirstScan,
+    pub(crate) first_scan: FirstScan,
     /// Dense visited-bitset slot ID per instruction (`u32::MAX` if in-degree <= 1).
-    pub bt_slot: Vec<u32>,
+    pub(crate) bt_slot: Vec<u32>,
     /// Number of instructions with a visited-bitset slot.
-    pub bt_count: usize,
+    pub(crate) bt_count: usize,
     /// \w, for Unicode word boundaries.
-    pub word: CharSet,
+    pub(crate) word: CharSet,
     /// Approximate heap size in bytes.
-    pub size: usize,
+    pub(crate) size: usize,
 }
 
 struct Compiler {
@@ -336,7 +336,7 @@ impl Compiler {
 
 /// Compiles the patterns (one for a Regex, several for a RegexSet; ncap
 /// groups each, counting group 0) within limit bytes.
-pub fn compile(hirs: &[Hir], ncap: usize, limit: usize) -> Result<Prog, Error> {
+pub(crate) fn compile(hirs: &[Hir], ncap: usize, limit: usize) -> Result<Prog, Error> {
     let mut c = Compiler {
         insts: Vec::new(),
         classes: Vec::new(),

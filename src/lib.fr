@@ -1,3 +1,5 @@
+#![deny(missing_docs)]
+
 //! Regular expression matching, searching, splitting, and replacement.
 //!
 //! The syntax and semantics follow RE2: there are no backreferences or
@@ -677,10 +679,7 @@ impl Regex {
         }
         let p = &self.inner.prog;
         if p.literal {
-            return match vm::skip(p, b, start, b.len()) {
-                Some(s) => Some((s, s + p.prefix.len())),
-                None => None,
-            };
+            return vm::skip(p, b, start, b.len()).map(|s| (s, s + p.prefix.len()));
         }
         let (search_start, req_pos) = Regex::prefilter(p, b, start)?;
         let mut g = self.acquire();
@@ -698,10 +697,7 @@ impl Regex {
         }
         let p = &self.inner.prog;
         if p.literal {
-            return match vm::skip(p, b, start, b.len()) {
-                Some(s) => Some((s, s + p.prefix.len())),
-                None => None,
-            };
+            return vm::skip(p, b, start, b.len()).map(|s| (s, s + p.prefix.len()));
         }
         let (search_start, req_pos) = Regex::prefilter(p, b, start)?;
         if cache.is_none() {
@@ -1026,14 +1022,12 @@ impl Regex {
     /// Returns the leftmost-first match with its groups, starting at or
     /// after byte `start` (see [`is_match_at`](Regex::is_match_at)).
     pub fn captures_at<'t>(&self, haystack: &'t str, start: usize) -> Option<Captures<'t>> {
-        match self.search_slots(haystack.as_bytes(), start) {
-            Some(slots) => Some(Captures {
+        self.search_slots(haystack.as_bytes(), start)
+            .map(|slots| Captures {
                 haystack,
                 slots,
                 inner: self.inner.clone(),
-            }),
-            None => None,
-        }
+            })
     }
 
     /// Returns an iterator over the capture groups of the successive
@@ -1487,10 +1481,7 @@ impl<'t> Captures<'t> {
     ///
     /// Panics if there is no group `i`.
     pub fn at(&self, i: usize) -> &'t str {
-        match self.get(i) {
-            Some(m) => m.as_str(),
-            None => "",
-        }
+        self.get(i).map_or("", |m| m.as_str())
     }
 
     /// Appends `replacement` to `dst`, with group references expanded.

@@ -4,45 +4,45 @@
 
 use crate::unicode;
 
-pub const MAX_CHAR: u32 = 0x10FFFF;
+pub(crate) const MAX_CHAR: u32 = 0x10FFFF;
 
 /// A set of chars: sorted, non-overlapping and non-adjacent inclusive
 /// ranges once canonical.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CharSet {
-    pub r: Vec<(u32, u32)>,
+pub(crate) struct CharSet {
+    pub(crate) r: Vec<(u32, u32)>,
 }
 
 impl CharSet {
-    pub fn new() -> CharSet {
+    pub(crate) fn new() -> CharSet {
         CharSet { r: Vec::new() }
     }
 
-    pub fn range(lo: u32, hi: u32) -> CharSet {
+    pub(crate) fn range(lo: u32, hi: u32) -> CharSet {
         let mut s = CharSet::new();
         s.r.push((lo, hi));
         s
     }
 
-    pub fn all() -> CharSet {
+    pub(crate) fn all() -> CharSet {
         CharSet::range(0, MAX_CHAR)
     }
 
     /// Adds a range; canonicalize() restores the invariants.
-    pub fn push(&mut self, lo: u32, hi: u32) {
+    pub(crate) fn push(&mut self, lo: u32, hi: u32) {
         self.r.push((lo, hi));
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.r.is_empty()
     }
 
-    pub fn is_all(&self) -> bool {
+    pub(crate) fn is_all(&self) -> bool {
         self.r.len() == 1 && self.r[0].0 == 0 && self.r[0].1 == MAX_CHAR
     }
 
     /// The single char of a one-char set.
-    pub fn single(&self) -> Option<u32> {
+    pub(crate) fn single(&self) -> Option<u32> {
         if self.r.len() == 1 && self.r[0].0 == self.r[0].1 {
             Some(self.r[0].0)
         } else {
@@ -50,7 +50,7 @@ impl CharSet {
         }
     }
 
-    pub fn canonicalize(&mut self) {
+    pub(crate) fn canonicalize(&mut self) {
         let n = self.r.len();
         if n < 2 {
             return;
@@ -81,7 +81,7 @@ impl CharSet {
         self.r = out;
     }
 
-    pub fn contains(&self, c: u32) -> bool {
+    pub(crate) fn contains(&self, c: u32) -> bool {
         let mut lo = 0;
         let mut hi = self.r.len();
         while lo < hi {
@@ -98,7 +98,7 @@ impl CharSet {
         false
     }
 
-    pub fn negate(&self) -> CharSet {
+    pub(crate) fn negate(&self) -> CharSet {
         let mut out = CharSet::new();
         let mut next = 0u32;
         for p in self.r.iter() {
@@ -113,14 +113,14 @@ impl CharSet {
         out
     }
 
-    pub fn unite(&self, other: &CharSet) -> CharSet {
+    pub(crate) fn unite(&self, other: &CharSet) -> CharSet {
         let mut out = CharSet { r: self.r.clone() };
         out.r.extend_from_slice(other.r.as_slice());
         out.canonicalize();
         out
     }
 
-    pub fn intersect(&self, other: &CharSet) -> CharSet {
+    pub(crate) fn intersect(&self, other: &CharSet) -> CharSet {
         let mut out = CharSet::new();
         let mut i = 0;
         let mut j = 0;
@@ -141,17 +141,17 @@ impl CharSet {
         out
     }
 
-    pub fn difference(&self, other: &CharSet) -> CharSet {
+    pub(crate) fn difference(&self, other: &CharSet) -> CharSet {
         self.intersect(&other.negate())
     }
 
-    pub fn symmetric_difference(&self, other: &CharSet) -> CharSet {
+    pub(crate) fn symmetric_difference(&self, other: &CharSet) -> CharSet {
         self.unite(other).difference(&self.intersect(other))
     }
 
     /// Adds the case variants of every char (simple case folding; only
     /// ASCII letters when unicode is false).
-    pub fn case_fold(&mut self, unicode: bool) {
+    pub(crate) fn case_fold(&mut self, unicode: bool) {
         let n = self.r.len();
         for i in 0..n {
             let (lo, hi) = self.r[i];
@@ -165,7 +165,7 @@ impl CharSet {
     }
 
     /// Whether some char of the set is not ASCII.
-    pub fn has_non_ascii(&self) -> bool {
+    pub(crate) fn has_non_ascii(&self) -> bool {
         !self.r.is_empty() && self.r[self.r.len() - 1].1 > 0x7F
     }
 }
@@ -215,7 +215,7 @@ fn last_run_at(c: u32) -> usize {
 }
 
 /// The next char of c's case orbit (c itself if it has no other case).
-pub fn fold_next(c: u32) -> u32 {
+pub(crate) fn fold_next(c: u32) -> u32 {
     let k = last_run_at(c);
     if k == fold_runs() {
         return c;
@@ -268,7 +268,7 @@ fn fold_range(s: &mut CharSet, lo: u32, hi: u32) {
 }
 
 /// The case orbit of c (c and its other cases), as a set.
-pub fn fold_char(c: u32, unicode: bool) -> CharSet {
+pub(crate) fn fold_char(c: u32, unicode: bool) -> CharSet {
     let mut s = CharSet::range(c, c);
     s.case_fold(unicode);
     s
@@ -333,7 +333,7 @@ fn prop(name: &str) -> CharSet {
 }
 
 /// \d: Unicode decimal digits, or 0-9.
-pub fn digit(unicode: bool) -> CharSet {
+pub(crate) fn digit(unicode: bool) -> CharSet {
     if unicode {
         categories(&["Nd"])
     } else {
@@ -342,7 +342,7 @@ pub fn digit(unicode: bool) -> CharSet {
 }
 
 /// \s: Unicode White_Space, or ASCII whitespace.
-pub fn space(unicode: bool) -> CharSet {
+pub(crate) fn space(unicode: bool) -> CharSet {
     if unicode {
         return prop("White_Space");
     }
@@ -353,7 +353,7 @@ pub fn space(unicode: bool) -> CharSet {
 
 /// \w: Alphabetic, marks, decimal digits, connector punctuation and
 /// Join_Control (UTS #18 Annex C), or [0-9A-Za-z_].
-pub fn word(unicode: bool) -> CharSet {
+pub(crate) fn word(unicode: bool) -> CharSet {
     if !unicode {
         return ascii_class("word").unwrap();
     }
@@ -367,7 +367,7 @@ fn alphabetic() -> CharSet {
 }
 
 /// [[:name:]] classes.
-pub fn ascii_class(name: &str) -> Option<CharSet> {
+pub(crate) fn ascii_class(name: &str) -> Option<CharSet> {
     let mut s = CharSet::new();
     match name {
         "alnum" => {
@@ -510,7 +510,7 @@ fn property_by_name(n: &str) -> Option<CharSet> {
 
 /// The class of \p{name}: a general category, script or property, also
 /// written gc=..., sc=... (or with ':').
-pub fn unicode_class(name: &str) -> Option<CharSet> {
+pub(crate) fn unicode_class(name: &str) -> Option<CharSet> {
     let (key, value) = match name.find('=') {
         Some(i) => (loose(&name[0..i]), loose(&name[i + 1..])),
         None => match name.find(':') {

@@ -27,14 +27,14 @@ fn find_iter_and_split() {
     let v: Vec<&str> = w.find_iter("héllo, wörld 42").map(|m| m.as_str()).collect();
     assert_eq!(v, vec!["héllo", "wörld", "42"]);
     let e = Regex::new(r"a*").unwrap();
-    let ms: Vec<(usize, usize)> = e
-        .find_iter("baaab")
-        .map(|m| (m.start(), m.end()))
-        .collect();
+    let ms: Vec<(usize, usize)> = e.find_iter("baaab").map(|m| (m.start(), m.end())).collect();
     assert_eq!(ms, vec![(0usize, 0usize), (1, 4), (5, 5)]);
     let sp: Vec<&str> = Regex::new(r"[,;]\s*").unwrap().split("a, b;c,,d").collect();
     assert_eq!(sp, vec!["a", "b", "c", "", "d"]);
-    let spn: Vec<&str> = Regex::new(r"\W+").unwrap().splitn("Hey! How are you?", 3).collect();
+    let spn: Vec<&str> = Regex::new(r"\W+")
+        .unwrap()
+        .splitn("Hey! How are you?", 3)
+        .collect();
     assert_eq!(spn, vec!["Hey", "How", "are you?"]);
 }
 

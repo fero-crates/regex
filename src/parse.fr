@@ -6,10 +6,10 @@ use super::{
     class::{self, CharSet},
 };
 
-pub const INF: u32 = u32::MAX;
+pub(crate) const INF: u32 = u32::MAX;
 
 #[derive(Clone, Debug)]
-pub enum Hir {
+pub(crate) enum Hir {
     Empty,
     Lit(u32),
     Class(CharSet),
@@ -24,7 +24,7 @@ pub enum Hir {
 
 /// Zero-width assertions; the bool is true for ASCII-only word chars.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Look {
+pub(crate) enum Look {
     Start,
     End,
     StartLine,
@@ -38,19 +38,19 @@ pub enum Look {
 }
 
 #[derive(Clone, Copy)]
-pub struct Flags {
-    pub i: bool,
-    pub m: bool,
-    pub s: bool,
-    pub x: bool,
-    pub swap_greed: bool,
-    pub unicode: bool,
+pub(crate) struct Flags {
+    pub(crate) i: bool,
+    pub(crate) m: bool,
+    pub(crate) s: bool,
+    pub(crate) x: bool,
+    pub(crate) swap_greed: bool,
+    pub(crate) unicode: bool,
 }
 
-pub struct Parsed {
-    pub hir: Hir,
+pub(crate) struct Parsed {
+    pub(crate) hir: Hir,
     /// The names of the capture groups by index (group 0 has none).
-    pub names: Vec<Option<String>>,
+    pub(crate) names: Vec<Option<String>>,
 }
 
 fn bx(h: Hir) -> Box<Hir> {
@@ -74,7 +74,12 @@ struct Parser<'a> {
     octal: bool,
 }
 
-pub fn parse(pattern: &str, flags: &Flags, nest_limit: u32, octal: bool) -> Result<Parsed, Error> {
+pub(crate) fn parse(
+    pattern: &str,
+    flags: &Flags,
+    nest_limit: u32,
+    octal: bool,
+) -> Result<Parsed, Error> {
     let mut names: Vec<Option<String>> = Vec::new();
     names.push(None);
     let mut p = Parser {

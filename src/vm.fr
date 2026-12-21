@@ -8,10 +8,10 @@ use super::{
 };
 
 /// An unset capture slot.
-pub const NONE: usize = usize::MAX;
+pub(crate) const NONE: usize = usize::MAX;
 
 /// The char at b[i] (valid UTF-8) and its length.
-pub fn decode(b: &[u8], i: usize) -> (u32, usize) {
+pub(crate) fn decode(b: &[u8], i: usize) -> (u32, usize) {
     let c0 = b[i] as u32;
     if c0 < 0x80 {
         return (c0, 1);
@@ -33,7 +33,7 @@ pub fn decode(b: &[u8], i: usize) -> (u32, usize) {
 }
 
 /// The length of the char at b[i].
-pub fn char_len(b: &[u8], i: usize) -> usize {
+pub(crate) fn char_len(b: &[u8], i: usize) -> usize {
     let c = b[i];
     if c < 0x80 {
         1
@@ -72,7 +72,7 @@ fn word_after(prog: &Prog, b: &[u8], at: usize, ascii: bool) -> bool {
 }
 
 /// Whether the assertion holds at b[at] (looking at the whole haystack).
-pub fn look(prog: &Prog, l: &Look, b: &[u8], at: usize) -> bool {
+pub(crate) fn look(prog: &Prog, l: &Look, b: &[u8], at: usize) -> bool {
     match l {
         Look::Start => at == 0,
         Look::End => at == b.len(),
@@ -102,7 +102,7 @@ unsafe fn read_u64(p: *const u8) -> u64 {
 }
 
 #[inline(always)]
-pub unsafe fn bytes_eq(a: *const u8, b: *const u8, n: usize) -> bool {
+pub(crate) unsafe fn bytes_eq(a: *const u8, b: *const u8, n: usize) -> bool {
     if n >= 8 {
         let mut k = 0usize;
         while k + 8 <= n {
@@ -125,7 +125,7 @@ pub unsafe fn bytes_eq(a: *const u8, b: *const u8, n: usize) -> bool {
 
 /// 8-byte SWAR search for a single byte `needle` in `b[start..end]`.
 #[inline]
-pub fn find_byte(b: &[u8], start: usize, end: usize, needle: u8) -> Option<usize> {
+pub(crate) fn find_byte(b: &[u8], start: usize, end: usize, needle: u8) -> Option<usize> {
     if start >= end {
         return None;
     }
@@ -153,7 +153,7 @@ pub fn find_byte(b: &[u8], start: usize, end: usize, needle: u8) -> Option<usize
 
 /// 8-byte SWAR search for either `b0` or `b1` in `b[start..end]`.
 #[inline]
-pub fn find_byte2(b: &[u8], start: usize, end: usize, b0: u8, b1: u8) -> Option<usize> {
+pub(crate) fn find_byte2(b: &[u8], start: usize, end: usize, b0: u8, b1: u8) -> Option<usize> {
     if start >= end {
         return None;
     }
@@ -186,7 +186,14 @@ pub fn find_byte2(b: &[u8], start: usize, end: usize, b0: u8, b1: u8) -> Option<
 
 /// 8-byte SWAR search for any of `b0`, `b1`, or `b2` in `b[start..end]`.
 #[inline]
-pub fn find_byte3(b: &[u8], start: usize, end: usize, b0: u8, b1: u8, b2: u8) -> Option<usize> {
+pub(crate) fn find_byte3(
+    b: &[u8],
+    start: usize,
+    end: usize,
+    b0: u8,
+    b1: u8,
+    b2: u8,
+) -> Option<usize> {
     if start >= end {
         return None;
     }
@@ -224,7 +231,13 @@ pub fn find_byte3(b: &[u8], start: usize, end: usize, b0: u8, b1: u8, b2: u8) ->
 /// Borrow-free 8-byte SWAR search for any byte in ASCII range `lo..=hi`
 /// (`0 <= lo <= hi <= 127`) in `b[start..end]`.
 #[inline]
-pub fn find_ascii_range(b: &[u8], start: usize, end: usize, lo: u8, hi: u8) -> Option<usize> {
+pub(crate) fn find_ascii_range(
+    b: &[u8],
+    start: usize,
+    end: usize,
+    lo: u8,
+    hi: u8,
+) -> Option<usize> {
     if start >= end {
         return None;
     }
@@ -257,7 +270,7 @@ pub fn find_ascii_range(b: &[u8], start: usize, end: usize, lo: u8, hi: u8) -> O
 }
 
 /// Fast 8-byte SWAR substring search in `b[start..end]`.
-pub fn find_bytes(b: &[u8], start: usize, end: usize, needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_bytes(b: &[u8], start: usize, end: usize, needle: &[u8]) -> Option<usize> {
     let n = needle.len();
     if n == 0 {
         return Some(start);
@@ -310,7 +323,7 @@ pub fn find_bytes(b: &[u8], start: usize, end: usize, needle: &[u8]) -> Option<u
 /// The first position at or after at where a match can start, by the
 /// literal prefix or the possible first bytes; None if there is none.
 #[inline]
-pub fn skip(prog: &Prog, b: &[u8], at: usize, end: usize) -> Option<usize> {
+pub(crate) fn skip(prog: &Prog, b: &[u8], at: usize, end: usize) -> Option<usize> {
     match prog.first_scan {
         FirstScan::Any => Some(at),
         FirstScan::Empty => None,
@@ -377,7 +390,7 @@ enum Frame {
 }
 
 /// The state of a Pike VM, reusable across searches of one program.
-pub struct PikeVM {
+pub(crate) struct PikeVM {
     clist: Threads,
     nlist: Threads,
     stack: Vec<Frame>,
@@ -386,7 +399,7 @@ pub struct PikeVM {
 }
 
 impl PikeVM {
-    pub fn new(prog: &Prog) -> PikeVM {
+    pub(crate) fn new(prog: &Prog) -> PikeVM {
         let n = prog.insts.len();
         PikeVM {
             clist: Threads::new(n, prog.nslots),
@@ -442,9 +455,7 @@ impl PikeVM {
                     _ => {
                         if ns > 0 {
                             let base = pc * ns;
-                            for k in 0..ns {
-                                self.nlist.caps[base + k] = self.scratch[k];
-                            }
+                            self.nlist.caps[base..base + ns].copy_from_slice(&self.scratch[..ns]);
                         }
                         break;
                     }
@@ -462,7 +473,7 @@ impl PikeVM {
     /// start if anchored), filling slots (as many as given). With earliest,
     /// stops at the first match state reached: slots then hold nothing
     /// useful but the returned end. Returns the match end.
-    pub fn exec(
+    pub(crate) fn exec(
         &mut self,
         prog: &Prog,
         b: &[u8],
@@ -523,9 +534,7 @@ impl PikeVM {
                             return Some(at);
                         }
                         let base = pc * ns;
-                        for k in 0..ns {
-                            slots[k] = self.clist.caps[base + k];
-                        }
+                        slots[..ns].copy_from_slice(&self.clist.caps[base..base + ns]);
                         matched = Some(at);
                         // Lower-priority threads lose to this match.
                         break;
@@ -534,9 +543,7 @@ impl PikeVM {
                 };
                 if ok {
                     let base = pc * ns;
-                    for k in 0..ns {
-                        self.scratch[k] = self.clist.caps[base + k];
-                    }
+                    self.scratch[..ns].copy_from_slice(&self.clist.caps[base..base + ns]);
                     self.add(prog, b, pc + 1, at + w);
                 }
             }
@@ -551,7 +558,7 @@ impl PikeVM {
 
     /// Runs the patterns of a RegexSet over all of b[start..], marking each
     /// one that matches somewhere.
-    pub fn exec_set(
+    pub(crate) fn exec_set(
         &mut self,
         prog: &Prog,
         b: &[u8],
@@ -619,7 +626,7 @@ impl PikeVM {
 
 /// Bounded backtracking: depth-first in priority order, never visiting an
 /// (instruction, position) pair twice, so linear in their number.
-pub struct Backtrack {
+pub(crate) struct Backtrack {
     jobs: Vec<Frame2>,
     visited: Vec<u64>,
 }
@@ -631,10 +638,10 @@ enum Frame2 {
 }
 
 /// The largest instructions * positions the backtracker takes on.
-pub const MAX_VISITED: usize = 256 * 1024;
+pub(crate) const MAX_VISITED: usize = 256 * 1024;
 
 impl Backtrack {
-    pub fn new() -> Backtrack {
+    pub(crate) fn new() -> Backtrack {
         Backtrack {
             jobs: Vec::new(),
             visited: Vec::new(),
@@ -644,7 +651,7 @@ impl Backtrack {
     /// The leftmost-first match starting exactly at start and ending by end,
     /// with its slots; prog.bt_count * (end - start + 1) must be at most
     /// MAX_VISITED.
-    pub fn exec(
+    pub(crate) fn exec(
         &mut self,
         prog: &Prog,
         b: &[u8],
@@ -661,7 +668,7 @@ impl Backtrack {
 
     /// The leftmost-first match anywhere in `b[start..end]` with its slots,
     /// reusing the visited bitset across start positions (linear worst case).
-    pub fn exec_unanchored(
+    pub(crate) fn exec_unanchored(
         &mut self,
         prog: &Prog,
         b: &[u8],
@@ -877,7 +884,7 @@ impl Backtrack {
 
 /// Outcome of the ASCII-fast Lazy DFA pre-check.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum DfaRes {
+pub(crate) enum DfaRes {
     /// A match exists; the leftmost-first match starts at or after this offset.
     MatchFrom(usize),
     NoMatch,
@@ -895,7 +902,7 @@ const DFA_MAX_STATES: usize = 512;
 /// Unanchored 128-column ASCII Lazy DFA for fast `is_match` and negative
 /// rejection. Falls back to `DfaRes::Bail` on any non-ASCII byte (`>= 0x80`) or
 /// state cache overflow.
-pub struct LazyDfa {
+pub(crate) struct LazyDfa {
     trans: Vec<u32>,
     states: Vec<Vec<u32>>,
     state_map: std::collections::HashMap<Vec<u32>, u32>,
@@ -908,7 +915,7 @@ pub struct LazyDfa {
 }
 
 impl LazyDfa {
-    pub fn new(ninsts: usize) -> LazyDfa {
+    pub(crate) fn new(ninsts: usize) -> LazyDfa {
         let mut seen = Vec::new();
         seen.resize(ninsts, 0);
         LazyDfa {
@@ -1047,7 +1054,7 @@ impl LazyDfa {
         next
     }
 
-    pub fn find_match_from(
+    pub(crate) fn find_match_from(
         &mut self,
         prog: &Prog,
         b: &[u8],
@@ -1184,9 +1191,7 @@ mod tests {
                         buf.clear();
                         buf.resize(start + pad_before + n + pad_after, 0x5Au8);
                         let pos = start + pad_before;
-                        for k in 0..n {
-                            buf[pos + k] = needle[k];
-                        }
+                        buf[pos..pos + n].copy_from_slice(&needle[..n]);
                         let end = buf.len();
                         let got = find_bytes(buf.as_slice(), start, end, needle.as_slice());
                         let exp = find_bytes_naive(buf.as_slice(), start, end, needle.as_slice());

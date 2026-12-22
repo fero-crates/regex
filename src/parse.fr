@@ -866,9 +866,8 @@ impl<'a> Parser<'a> {
             if self.is('-') && n1.is_some() && n1 != Some(']') && n1 != Some('-') {
                 self.pos += 1;
                 self.class_space();
-                let hi = match self.class_atom()? {
-                    Esc::Char(c) => c,
-                    _ => return self.err("invalid character class range", item, self.pos),
+                let Esc::Char(hi) = self.class_atom()? else {
+                    return self.err("invalid character class range", item, self.pos);
                 };
                 if hi < lo {
                     return self.err(

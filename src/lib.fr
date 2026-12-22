@@ -1153,9 +1153,8 @@ impl Regex {
     ) -> Cow<'t, str> {
         if let Some(lit) = rep.no_expansion() {
             let mut it = self.find_iter(haystack);
-            let first = match it.next() {
-                Some(m) => m,
-                None => return Cow::Borrowed(haystack),
+            let Some(first) = it.next() else {
+                return Cow::Borrowed(haystack);
             };
             let mut out = String::with_capacity(haystack.len());
             out.push_str(&haystack[0..first.start]);
@@ -1178,9 +1177,8 @@ impl Regex {
         }
         if !rep.needs_captures() {
             let mut it = self.find_iter(haystack);
-            let first = match it.next() {
-                Some(m) => m,
-                None => return Cow::Borrowed(haystack),
+            let Some(first) = it.next() else {
+                return Cow::Borrowed(haystack);
             };
             let mut out = String::with_capacity(haystack.len());
             let mut last = 0;
@@ -1213,9 +1211,8 @@ impl Regex {
             return Cow::Owned(out);
         }
         let mut it = self.captures_iter(haystack);
-        let first = match it.next() {
-            Some(c) => c,
-            None => return Cow::Borrowed(haystack),
+        let Some(first) = it.next() else {
+            return Cow::Borrowed(haystack);
         };
         let mut out = String::with_capacity(haystack.len());
         let mut last = 0;
@@ -1296,9 +1293,8 @@ impl Regex {
         mut f: F,
     ) -> Cow<'t, str> {
         let mut it = self.captures_iter(haystack);
-        let first = match it.next() {
-            Some(c) => c,
-            None => return Cow::Borrowed(haystack),
+        let Some(first) = it.next() else {
+            return Cow::Borrowed(haystack);
         };
         let mut out = String::with_capacity(haystack.len());
         let mut last = 0;

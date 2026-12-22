@@ -5,11 +5,8 @@ use regex::Regex;
 
 // The matches of pat in hay with their groups: "pat: [start,end group...] ...".
 fn show(pat: &str, hay: &str) -> String {
-    let re = match Regex::new(pat) {
-        Ok(r) => r,
-        Err(_) => {
-            return format!("{}: ERR", pat);
-        }
+    let Ok(re) = Regex::new(pat) else {
+        return format!("{}: ERR", pat);
     };
     let mut s = format!("{}:", pat);
     for c in re.captures_iter(hay) {

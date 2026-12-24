@@ -1,6 +1,6 @@
 // std::regex API: captures by name, replacement expansion (Cow), iterators,
 // split, builder flags, RegexSet, escape, NoExpand, closures, errors.
-use regex::{NoExpand, Regex, RegexBuilder, RegexSet, escape};
+use regex::{NoExpand, Regex, RegexBuilder, RegexSet};
 
 #[test]
 fn named_captures_and_replacement_expansion() {
@@ -66,7 +66,7 @@ fn builder_set_escape() {
     let set = RegexSet::new(["foo", r"\d+", "bar$"]).unwrap();
     let hits: Vec<usize> = set.matches("foo 12").into_iter().collect();
     assert_eq!(hits, vec![0usize, 1]);
-    assert_eq!(format!("{}", escape("a.b*c")), r"a\.b\*c");
+    assert_eq!(format!("{}", Regex::escape("a.b*c")), r"a\.b\*c");
 }
 
 #[test]

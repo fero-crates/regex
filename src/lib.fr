@@ -276,34 +276,6 @@ pub struct Regex {
     inner: Arc<RegexInner>,
 }
 
-/// Escapes the meta characters of `text`, so that it matches literally as
-/// a pattern.
-///
-/// # Examples
-///
-/// ```
-/// use regex::{Regex, escape};
-///
-/// assert_eq!(escape("1.5*(x+y)"), r"1\.5\*\(x\+y\)");
-/// let re = Regex::new(escape("a.b").as_str()).unwrap();
-/// assert!(re.is_match("a.b"));
-/// assert!(!re.is_match("axb"));
-/// ```
-pub fn escape(text: &str) -> String {
-    let mut s = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
-            | '#' | '&' | '-' | '~' => {
-                s.push('\\');
-                s.push(c);
-            }
-            _ => s.push(c),
-        }
-    }
-    s
-}
-
 /// A builder of a [`Regex`] with flags and limits.
 ///
 /// The flags are those a pattern can set with `(?flags)`; the builder
@@ -475,6 +447,34 @@ impl Regex {
     /// ```
     pub fn new(pattern: &str) -> Result<Regex, Error> {
         RegexBuilder::new(pattern).build()
+    }
+
+    /// Escapes the meta characters of `text`, so that it matches literally as
+    /// a pattern.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use regex::Regex;
+    ///
+    /// assert_eq!(Regex::escape("1.5*(x+y)"), r"1\.5\*\(x\+y\)");
+    /// let re = Regex::new(Regex::escape("a.b").as_str()).unwrap();
+    /// assert!(re.is_match("a.b"));
+    /// assert!(!re.is_match("axb"));
+    /// ```
+    pub fn escape(text: &str) -> String {
+        let mut s = String::with_capacity(text.len());
+        for c in text.chars() {
+            match c {
+                '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^'
+                | '$' | '#' | '&' | '-' | '~' => {
+                    s.push('\\');
+                    s.push(c);
+                }
+                _ => s.push(c),
+            }
+        }
+        s
     }
 
     /// Returns the pattern the regex was compiled from.

@@ -1,0 +1,47 @@
+//! Example: parsing and redacting structured server logs using `Regex`,
+//! named capture groups, `RegexSet`, and closure replacement.
+
+use regex::{Regex, RegexSet};
+
+fn main() {
+    let logs = [
+        "2026-04-18 10:15:32 INFO  [req=849201] user=alice@example.com latency=12ms",
+        "2026-04-18 10:15:33 WARN  [req=849202] user=bob@corp.org latency=250ms",
+        "2026-04-18 10:15:34 ERROR [req=849203] user=carol@fero.dev latency=1840ms",
+    ];
+
+    let line_re = Regex::new(
+        r"(?P<date>\d{4}-\d{2}-\d{2}) (?P<time>\d{2}:\d{2}:\d{2}) (?P<level>INFO|WARN|ERROR)\s+\[req=(?P<req>\d+)\] user=(?P<email>\S+) latency=(?P<ms>\d+)ms",
+    )
+    .unwrap();
+
+    let classifier = RegexSet::new([r"\bERROR\b", r"\bWARN\b", r"latency=\d{3,}ms"]).unwrap();
+
+    let email_re = Regex::new(r"([\w.+-]+)@([\w.-]+)").unwrap();
+
+    for line in logs.iter() {
+        let line = *line;
+        let flags = classifier.matches(line);
+        let severity = if flags.matched(0) {
+            "critical"
+        } else if flags.matched(1) {
+            "warning"
+        } else {
+            "normal"
+        };
+        let slow = flags.matched(2);
+
+        if let Some(caps) = line_re.captures(line) {
+            let redacted = email_re.replace_all_with(line, |c| format!("***@{}", c.at(2)));
+            println!(
+                "[{} slow={}] req={} level={} ms={} | {}",
+                severity,
+                slow,
+                caps.name("req").unwrap().as_str(),
+                caps.name("level").unwrap().as_str(),
+                caps.name("ms").unwrap().as_str(),
+                redacted,
+            );
+        }
+    }
+}

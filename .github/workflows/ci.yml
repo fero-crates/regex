@@ -37,8 +37,10 @@ jobs:
         if: runner.os != 'Windows'
         run: fero fmt --check
 
-      - name: Test
-        run: fero test --check -D warnings
+      - name: Check & Test
+        run: |
+          fero check --all-targets -D warnings
+          fero test --check -D warnings
 
       - name: Check docs
         run: fero doc --no-deps -D warnings

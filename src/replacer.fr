@@ -1,0 +1,116 @@
+//! Replacement trait and literal wrapper for `Regex::replace` methods.
+
+use std::borrow::Cow;
+
+use crate::Captures;
+
+/// A replacement for the matches of [`Regex::replace`](crate::Regex::replace)
+/// and the like.
+///
+/// It is implemented by `&str`, `String`, `&String`, `Cow<str>` (with `$`
+/// group references expanded, see [`Captures::expand`]), and [`NoExpand`]
+/// (a literal). For closure-based replacement, use
+/// [`Regex::replace_all_with`](crate::Regex::replace_all_with) and the related
+/// `*_with` methods.
+pub trait Replacer {
+    /// Appends the replacement of the match with groups `caps` to `dst`.
+    fn replace_append(&mut self, caps: &Captures<'_>, dst: &mut String);
+
+    /// Returns the replacement if it is the same for every match (no `$`
+    /// to expand), which makes replacing faster.
+    fn no_expansion<'r>(&'r mut self) -> Option<Cow<'r, str>> {
+        None
+    }
+
+    /// Returns `true` if the replacement needs the groups of each match.
+    fn needs_captures(&self) -> bool {
+        true
+    }
+}
+
+fn has_dollar(s: &str) -> bool {
+    s.as_bytes().contains(&b'$')
+}
+
+impl<'a> Replacer for &'a str {
+    fn replace_append(&mut self, caps: &Captures<'_>, dst: &mut String) {
+        caps.expand(*self, dst);
+    }
+
+    fn no_expansion<'r>(&'r mut self) -> Option<Cow<'r, str>> {
+        if has_dollar(*self) {
+            None
+        } else {
+            Some(Cow::Borrowed(*self))
+        }
+    }
+}
+
+impl Replacer for String {
+    fn replace_append(&mut self, caps: &Captures<'_>, dst: &mut String) {
+        caps.expand(self.as_str(), dst);
+    }
+
+    fn no_expansion<'r>(&'r mut self) -> Option<Cow<'r, str>> {
+        if has_dollar(self.as_str()) {
+            None
+        } else {
+            Some(Cow::Borrowed(self.as_str()))
+        }
+    }
+}
+
+impl<'a> Replacer for &'a String {
+    fn replace_append(&mut self, caps: &Captures<'_>, dst: &mut String) {
+        caps.expand(self.as_str(), dst);
+    }
+
+    fn no_expansion<'r>(&'r mut self) -> Option<Cow<'r, str>> {
+        if has_dollar(self.as_str()) {
+            None
+        } else {
+            Some(Cow::Borrowed(self.as_str()))
+        }
+    }
+}
+
+impl<'a> Replacer for Cow<'a, str> {
+    fn replace_append(&mut self, caps: &Captures<'_>, dst: &mut String) {
+        caps.expand(self.as_ref(), dst);
+    }
+
+    fn no_expansion<'r>(&'r mut self) -> Option<Cow<'r, str>> {
+        let s: &'r str = match self {
+            Cow::Borrowed(b) => *b,
+            Cow::Owned(o) => o.as_str(),
+        };
+        if has_dollar(s) {
+            None
+        } else {
+            Some(Cow::Borrowed(s))
+        }
+    }
+}
+
+/// A replacement used as it is: `$` is not special in it.
+///
+/// # Examples
+///
+/// ```
+/// use regex::{NoExpand, Regex};
+///
+/// let re = Regex::new(r"\d+").unwrap();
+/// assert_eq!(re.replace_all("cost 10", NoExpand("$1")), "cost $1");
+/// ```
+#[derive(Clone, Copy)]
+pub struct NoExpand<'t>(pub &'t str);
+
+impl<'t> Replacer for NoExpand<'t> {
+    fn replace_append(&mut self, _caps: &Captures<'_>, dst: &mut String) {
+        dst.push_str(self.0);
+    }
+
+    fn no_expansion<'r>(&'r mut self) -> Option<Cow<'r, str>> {
+        Some(Cow::Borrowed(self.0))
+    }
+}

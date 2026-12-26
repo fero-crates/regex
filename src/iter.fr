@@ -1,0 +1,376 @@
+//! Iterators over regex matches, captures, capture names, and splits.
+
+use std::fmt::{self, Debug, Formatter};
+
+use crate::{Cache, Captures, Match, Regex, vm};
+
+/// An iterator over the names of all capture groups of a [`Regex`], made by
+/// [`Regex::capture_names`].
+///
+/// Yields `None` for group 0 and unnamed groups, and `Some(name)` for named
+/// groups.
+#[derive(Clone, Debug)]
+pub struct CaptureNames<'r> {
+    names: &'r [Option<String>],
+    front: usize,
+    back: usize,
+}
+
+impl<'r> CaptureNames<'r> {
+    pub(crate) fn new(names: &'r [Option<String>]) -> CaptureNames<'r> {
+        CaptureNames {
+            names,
+            front: 0,
+            back: names.len(),
+        }
+    }
+}
+
+impl<'r> Iterator for CaptureNames<'r> {
+    type Item = Option<&'r str>;
+
+    fn next(&mut self) -> Option<Option<&'r str>> {
+        if self.front >= self.back {
+            return None;
+        }
+        let item = match &self.names[self.front] {
+            Some(s) => Some(s.as_str()),
+            None => None,
+        };
+        self.front += 1;
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.back - self.front;
+        (rem, Some(rem))
+    }
+}
+
+impl<'r> DoubleEndedIterator for CaptureNames<'r> {
+    fn next_back(&mut self) -> Option<Option<&'r str>> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.back -= 1;
+        let item = match &self.names[self.back] {
+            Some(s) => Some(s.as_str()),
+            None => None,
+        };
+        Some(item)
+    }
+}
+
+impl<'r> ExactSizeIterator for CaptureNames<'r> {}
+
+/// An iterator over all capture groups of a single [`Captures`], made by
+/// [`Captures::iter`].
+///
+/// Yields `None` for groups that did not participate in the match.
+pub struct SubCaptureMatches<'c, 't> {
+    caps: &'c Captures<'t>,
+    front: usize,
+    back: usize,
+}
+
+impl<'c, 't> SubCaptureMatches<'c, 't> {
+    pub(crate) fn new(caps: &'c Captures<'t>) -> SubCaptureMatches<'c, 't> {
+        SubCaptureMatches {
+            caps,
+            front: 0,
+            back: caps.len(),
+        }
+    }
+}
+
+impl<'c, 't> Clone for SubCaptureMatches<'c, 't> {
+    fn clone(&self) -> SubCaptureMatches<'c, 't> {
+        SubCaptureMatches {
+            caps: self.caps,
+            front: self.front,
+            back: self.back,
+        }
+    }
+}
+
+impl<'c, 't> Debug for SubCaptureMatches<'c, 't> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("SubCaptureMatches")
+            .field("front", &self.front)
+            .field("back", &self.back)
+            .finish()
+    }
+}
+
+impl<'c, 't> Iterator for SubCaptureMatches<'c, 't> {
+    type Item = Option<Match<'t>>;
+
+    fn next(&mut self) -> Option<Option<Match<'t>>> {
+        if self.front >= self.back {
+            return None;
+        }
+        let m = self.caps.get(self.front);
+        self.front += 1;
+        Some(m)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.back - self.front;
+        (rem, Some(rem))
+    }
+}
+
+impl<'c, 't> DoubleEndedIterator for SubCaptureMatches<'c, 't> {
+    fn next_back(&mut self) -> Option<Option<Match<'t>>> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.back -= 1;
+        Some(self.caps.get(self.back))
+    }
+}
+
+impl<'c, 't> ExactSizeIterator for SubCaptureMatches<'c, 't> {}
+
+// The next match at or after at that is not an empty match right where the
+// last match ended.
+fn next_match(
+    re: &Regex,
+    haystack: &str,
+    at: &mut usize,
+    last: &mut Option<usize>,
+    cache: &mut Option<Box<Cache>>,
+) -> Option<(usize, usize)> {
+    let b = haystack.as_bytes();
+    loop {
+        if *at > b.len() {
+            return None;
+        }
+        let (s, e) = re.search_with(b, *at, cache)?;
+        if s == e && Some(e) == *last {
+            // Not the empty match right after the last one: one char on.
+            if e >= b.len() {
+                return None;
+            }
+            *at = e + vm::char_len(b, e);
+            continue;
+        }
+        *at = e;
+        *last = Some(e);
+        return Some((s, e));
+    }
+}
+
+/// An iterator over the non-overlapping matches of a regex, made by
+/// [`Regex::find_iter`].
+pub struct Matches<'r, 't> {
+    re: &'r Regex,
+    haystack: &'t str,
+    at: usize,
+    last: Option<usize>,
+    cache: Option<Box<Cache>>,
+}
+
+impl<'r, 't> Matches<'r, 't> {
+    pub(crate) fn new(re: &'r Regex, haystack: &'t str) -> Matches<'r, 't> {
+        Matches {
+            re,
+            haystack,
+            at: 0,
+            last: None,
+            cache: None,
+        }
+    }
+}
+
+impl<'r, 't> Clone for Matches<'r, 't> {
+    fn clone(&self) -> Matches<'r, 't> {
+        Matches {
+            re: self.re,
+            haystack: self.haystack,
+            at: self.at,
+            last: self.last,
+            cache: None,
+        }
+    }
+}
+
+impl<'r, 't> Drop for Matches<'r, 't> {
+    fn drop(&mut self) {
+        if let Some(c) = self.cache.take() {
+            self.re.put_box_cache(c);
+        }
+    }
+}
+
+impl<'r, 't> Iterator for Matches<'r, 't> {
+    type Item = Match<'t>;
+
+    fn next(&mut self) -> Option<Match<'t>> {
+        match next_match(
+            self.re,
+            self.haystack,
+            &mut self.at,
+            &mut self.last,
+            &mut self.cache,
+        ) {
+            Some((s, e)) => Some(Match {
+                haystack: self.haystack,
+                start: s,
+                end: e,
+            }),
+            None => None,
+        }
+    }
+}
+
+/// An iterator over the groups of the non-overlapping matches of a regex,
+/// made by [`Regex::captures_iter`].
+pub struct CaptureMatches<'r, 't> {
+    re: &'r Regex,
+    haystack: &'t str,
+    at: usize,
+    last: Option<usize>,
+    cache: Option<Box<Cache>>,
+}
+
+impl<'r, 't> CaptureMatches<'r, 't> {
+    pub(crate) fn new(re: &'r Regex, haystack: &'t str) -> CaptureMatches<'r, 't> {
+        CaptureMatches {
+            re,
+            haystack,
+            at: 0,
+            last: None,
+            cache: None,
+        }
+    }
+}
+
+impl<'r, 't> Clone for CaptureMatches<'r, 't> {
+    fn clone(&self) -> CaptureMatches<'r, 't> {
+        CaptureMatches {
+            re: self.re,
+            haystack: self.haystack,
+            at: self.at,
+            last: self.last,
+            cache: None,
+        }
+    }
+}
+
+impl<'r, 't> Drop for CaptureMatches<'r, 't> {
+    fn drop(&mut self) {
+        if let Some(c) = self.cache.take() {
+            self.re.put_box_cache(c);
+        }
+    }
+}
+
+impl<'r, 't> Iterator for CaptureMatches<'r, 't> {
+    type Item = Captures<'t>;
+
+    fn next(&mut self) -> Option<Captures<'t>> {
+        let b = self.haystack.as_bytes();
+        loop {
+            if self.at > b.len() {
+                return None;
+            }
+            let slots = self.re.search_slots_with(b, self.at, &mut self.cache)?;
+            let sl = slots.as_slice();
+            let s = sl[0];
+            let e = sl[1];
+            if s == e && Some(e) == self.last {
+                if e >= b.len() {
+                    return None;
+                }
+                self.at = e + vm::char_len(b, e);
+                continue;
+            }
+            self.at = e;
+            self.last = Some(e);
+            return Some(Captures {
+                haystack: self.haystack,
+                slots,
+                inner: self.re.inner.clone(),
+            });
+        }
+    }
+}
+
+/// An iterator over the pieces of a haystack between the matches of a
+/// regex, made by [`Regex::split`].
+#[derive(Clone)]
+pub struct Split<'r, 't> {
+    finder: Matches<'r, 't>,
+    last: usize,
+    done: bool,
+}
+
+impl<'r, 't> Split<'r, 't> {
+    pub(crate) fn new(re: &'r Regex, haystack: &'t str) -> Split<'r, 't> {
+        Split {
+            finder: Matches::new(re, haystack),
+            last: 0,
+            done: false,
+        }
+    }
+}
+
+impl<'r, 't> Iterator for Split<'r, 't> {
+    type Item = &'t str;
+
+    fn next(&mut self) -> Option<&'t str> {
+        if self.done {
+            return None;
+        }
+        let h = self.finder.haystack;
+        match self.finder.next() {
+            Some(m) => {
+                let piece = &h[self.last..m.start];
+                self.last = m.end;
+                Some(piece)
+            }
+            None => {
+                self.done = true;
+                Some(&h[self.last..])
+            }
+        }
+    }
+}
+
+/// An iterator over at most a given number of pieces of a haystack
+/// between the matches of a regex, made by [`Regex::splitn`].
+#[derive(Clone)]
+pub struct SplitN<'r, 't> {
+    splits: Split<'r, 't>,
+    limit: usize,
+}
+
+impl<'r, 't> SplitN<'r, 't> {
+    pub(crate) fn new(re: &'r Regex, haystack: &'t str, limit: usize) -> SplitN<'r, 't> {
+        SplitN {
+            splits: Split::new(re, haystack),
+            limit,
+        }
+    }
+}
+
+impl<'r, 't> Iterator for SplitN<'r, 't> {
+    type Item = &'t str;
+
+    fn next(&mut self) -> Option<&'t str> {
+        if self.limit == 0 {
+            return None;
+        }
+        self.limit -= 1;
+        if self.limit > 0 {
+            return self.splits.next();
+        }
+        if self.splits.done {
+            return None;
+        }
+        self.splits.done = true;
+        let h = self.splits.finder.haystack;
+        Some(&h[self.splits.last..])
+    }
+}

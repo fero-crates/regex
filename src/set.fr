@@ -1,0 +1,420 @@
+//! Multi-pattern regular expression sets (`RegexSet`, `RegexSetBuilder`,
+//! `SetMatches`, and their iterators).
+
+use std::{
+    fmt::{self, Debug, Formatter},
+    sync::{Arc, Mutex},
+};
+
+use crate::{
+    Error, RegexBuilder,
+    compile::{self, Prog},
+    parse,
+    vm::PikeVM,
+};
+
+struct RegexSetInner {
+    pats: Vec<String>,
+    prog: Prog,
+    pool: Mutex<Vec<PikeVM>>,
+}
+
+/// A set of regular expressions matched together, in one pass over the
+/// haystack.
+///
+/// A `RegexSet` tells which of its patterns match somewhere in a
+/// haystack, not where: use a [`Regex`](crate::Regex) of a pattern for its
+/// matches.
+///
+/// # Examples
+///
+/// ```
+/// use regex::RegexSet;
+///
+/// let set = RegexSet::new([
+///     r"\w+", r"\d+", r"\pL+", r"foo", r"bar", r"barfoo", r"foobar",
+/// ])
+/// .unwrap();
+/// let matched: Vec<usize> = set.matches("foobar").into_iter().collect();
+/// assert_eq!(matched, vec![0, 2, 3, 4, 6]);
+/// assert!(set.matches("foobar").matched(6));
+/// ```
+#[derive(Clone)]
+pub struct RegexSet {
+    inner: Arc<RegexSetInner>,
+}
+
+impl RegexSet {
+    /// Compiles a set of patterns.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a pattern is not valid or the set is too big.
+    pub fn new<I, S>(patterns: I) -> Result<RegexSet, Error>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut pats = Vec::new();
+        for p in patterns {
+            pats.push(p.as_ref().to_string());
+        }
+        RegexSet::build(pats, RegexBuilder::with(Vec::new()))
+    }
+
+    /// Returns a set of no patterns, which matches nothing.
+    pub fn empty() -> RegexSet {
+        RegexSet::build(Vec::new(), RegexBuilder::with(Vec::new())).unwrap()
+    }
+
+    fn build(pats: Vec<String>, b: RegexBuilder) -> Result<RegexSet, Error> {
+        let mut hirs = Vec::new();
+        for p in pats.iter() {
+            let parsed = parse::parse(p.as_str(), &b.flags, b.nest_limit, b.octal)?;
+            hirs.push(parsed.hir);
+        }
+        let prog = compile::compile(&hirs, 1, b.size_limit)?;
+        Ok(RegexSet {
+            inner: Arc::new(RegexSetInner {
+                pats,
+                prog,
+                pool: Mutex::new(Vec::new()),
+            }),
+        })
+    }
+
+    /// Returns the number of patterns.
+    pub fn len(&self) -> usize {
+        self.inner.pats.len()
+    }
+
+    /// Returns `true` if the set has no patterns.
+    pub fn is_empty(&self) -> bool {
+        self.inner.pats.is_empty()
+    }
+
+    /// Returns the patterns, in the order they were given.
+    pub fn patterns(&self) -> &[String] {
+        self.inner.pats.as_slice()
+    }
+
+    /// Returns `true` if any pattern matches somewhere in the haystack.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use regex::RegexSet;
+    ///
+    /// let set = RegexSet::new([r"^\d+$", r"^[a-z]+$"]).unwrap();
+    /// assert!(set.is_match("abc"));
+    /// assert!(!set.is_match("a1"));
+    /// ```
+    pub fn is_match(&self, haystack: &str) -> bool {
+        self.run(haystack, true).matched_any()
+    }
+
+    /// Returns which patterns match somewhere in the haystack.
+    pub fn matches(&self, haystack: &str) -> SetMatches {
+        self.run(haystack, false)
+    }
+
+    fn run(&self, haystack: &str, earliest: bool) -> SetMatches {
+        let mut m: Vec<bool> = Vec::new();
+        m.resize(self.inner.pats.len(), false);
+        if self.inner.pats.is_empty() {
+            return SetMatches { m };
+        }
+        let mut vm1 = {
+            let mut guard = match self.inner.pool.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            match guard.pop() {
+                Some(x) => x,
+                None => PikeVM::new(&self.inner.prog),
+            }
+        };
+        vm1.exec_set(&self.inner.prog, haystack.as_bytes(), 0, &mut m, earliest);
+        {
+            let mut guard = match self.inner.pool.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            if guard.len() < 16 {
+                guard.push(vm1);
+            }
+        }
+        SetMatches { m }
+    }
+}
+
+impl Debug for RegexSet {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_fmt(format_args!("RegexSet({:?})", self.inner.pats))
+    }
+}
+
+/// Which patterns of a [`RegexSet`] matched, as [`RegexSet::matches`]
+/// returns it.
+///
+/// Iterating over it gives the indices of the patterns that matched.
+///
+/// # Examples
+///
+/// ```
+/// use regex::RegexSet;
+///
+/// let m = RegexSet::new(["a", "b", "c"]).unwrap().matches("cab?");
+/// assert!(m.matched_all());
+/// let m = RegexSet::new(["a", "x"]).unwrap().matches("cab");
+/// assert!(m.matched_any());
+/// assert!(!m.matched(1));
+/// assert_eq!(m.len(), 2);
+/// assert!(!m.is_empty());
+/// assert_eq!(m.iter().collect::<Vec<usize>>(), vec![0]);
+/// ```
+#[derive(Clone, Debug)]
+pub struct SetMatches {
+    m: Vec<bool>,
+}
+
+impl SetMatches {
+    /// Returns `true` if any pattern matched.
+    pub fn matched_any(&self) -> bool {
+        self.m.contains(&true)
+    }
+
+    /// Returns `true` if every pattern matched.
+    pub fn matched_all(&self) -> bool {
+        !self.m.contains(&false)
+    }
+
+    /// Returns `true` if pattern `i` matched.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no pattern `i`.
+    pub fn matched(&self, i: usize) -> bool {
+        self.m[i]
+    }
+
+    /// Returns the number of patterns of the set (matched or not).
+    pub fn len(&self) -> usize {
+        self.m.len()
+    }
+
+    /// Returns `true` if the underlying [`RegexSet`] has no patterns.
+    pub fn is_empty(&self) -> bool {
+        self.m.is_empty()
+    }
+
+    /// Returns an iterator over the indices of the patterns that matched,
+    /// in increasing order.
+    pub fn iter(&self) -> SetMatchesIter<'_> {
+        SetMatchesIter {
+            m: self.m.as_slice(),
+            front: 0,
+            back: self.m.len(),
+        }
+    }
+}
+
+/// A borrowing iterator over the matched pattern indices of a [`SetMatches`],
+/// made by [`SetMatches::iter`].
+#[derive(Clone, Debug)]
+pub struct SetMatchesIter<'a> {
+    m: &'a [bool],
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for SetMatchesIter<'a> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        while self.front < self.back {
+            let i = self.front;
+            self.front += 1;
+            if self.m[i] {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.back - self.front))
+    }
+}
+
+impl<'a> DoubleEndedIterator for SetMatchesIter<'a> {
+    fn next_back(&mut self) -> Option<usize> {
+        while self.front < self.back {
+            self.back -= 1;
+            if self.m[self.back] {
+                return Some(self.back);
+            }
+        }
+        None
+    }
+}
+
+/// An owning iterator over the matched pattern indices of a [`SetMatches`],
+/// made by the `IntoIterator` implementation on [`SetMatches`].
+#[derive(Clone, Debug)]
+pub struct SetMatchesIntoIter {
+    m: Vec<bool>,
+    front: usize,
+    back: usize,
+}
+
+impl Iterator for SetMatchesIntoIter {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        while self.front < self.back {
+            let i = self.front;
+            self.front += 1;
+            if self.m[i] {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.back - self.front))
+    }
+}
+
+impl DoubleEndedIterator for SetMatchesIntoIter {
+    fn next_back(&mut self) -> Option<usize> {
+        while self.front < self.back {
+            self.back -= 1;
+            if self.m[self.back] {
+                return Some(self.back);
+            }
+        }
+        None
+    }
+}
+
+impl IntoIterator for SetMatches {
+    type Item = usize;
+    type IntoIter = SetMatchesIntoIter;
+
+    fn into_iter(self) -> SetMatchesIntoIter {
+        let back = self.m.len();
+        SetMatchesIntoIter {
+            m: self.m,
+            front: 0,
+            back,
+        }
+    }
+}
+
+/// A builder of a [`RegexSet`] with flags and limits, as [`RegexBuilder`].
+///
+/// # Examples
+///
+/// ```
+/// use regex::RegexSetBuilder;
+///
+/// let set = RegexSetBuilder::new(["^foo", "bar$"])
+///     .case_insensitive(true)
+///     .build()
+///     .unwrap();
+/// assert!(set.matches("FOO BAR").matched_all());
+/// ```
+#[derive(Clone)]
+pub struct RegexSetBuilder {
+    b: RegexBuilder,
+}
+
+impl RegexSetBuilder {
+    /// Returns a builder of a set of `patterns`, with the default flags and
+    /// limits.
+    pub fn new<I, S>(patterns: I) -> RegexSetBuilder
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut pats = Vec::new();
+        for p in patterns {
+            pats.push(p.as_ref().to_string());
+        }
+        RegexSetBuilder {
+            b: RegexBuilder::with(pats),
+        }
+    }
+
+    /// Compiles the set with the builder's settings.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a pattern is not valid, nests deeper than the nest limit,
+    /// or the set is too big.
+    pub fn build(&self) -> Result<RegexSet, Error> {
+        RegexSet::build(self.b.pats.clone(), self.b.clone())
+    }
+
+    /// Sets the `i` flag for every pattern (see
+    /// [`RegexBuilder::case_insensitive`]).
+    pub fn case_insensitive(&mut self, yes: bool) -> &mut RegexSetBuilder {
+        self.b.flags.i = yes;
+        self
+    }
+
+    /// Sets the `m` flag for every pattern (see [`RegexBuilder::multi_line`]).
+    pub fn multi_line(&mut self, yes: bool) -> &mut RegexSetBuilder {
+        self.b.flags.m = yes;
+        self
+    }
+
+    /// Sets the `s` flag for every pattern (see
+    /// [`RegexBuilder::dot_matches_new_line`]).
+    pub fn dot_matches_new_line(&mut self, yes: bool) -> &mut RegexSetBuilder {
+        self.b.flags.s = yes;
+        self
+    }
+
+    /// Sets the `x` flag for every pattern (see
+    /// [`RegexBuilder::ignore_whitespace`]).
+    pub fn ignore_whitespace(&mut self, yes: bool) -> &mut RegexSetBuilder {
+        self.b.flags.x = yes;
+        self
+    }
+
+    /// Sets the `U` flag for every pattern (see [`RegexBuilder::swap_greed`]).
+    pub fn swap_greed(&mut self, yes: bool) -> &mut RegexSetBuilder {
+        self.b.flags.swap_greed = yes;
+        self
+    }
+
+    /// Sets the `u` flag for every pattern (see [`RegexBuilder::unicode`]).
+    pub fn unicode(&mut self, yes: bool) -> &mut RegexSetBuilder {
+        self.b.flags.unicode = yes;
+        self
+    }
+
+    /// Sets whether `\0` to `\777` are octal escapes for every pattern (see
+    /// [`RegexBuilder::octal`]).
+    pub fn octal(&mut self, yes: bool) -> &mut RegexSetBuilder {
+        self.b.octal = yes;
+        self
+    }
+
+    /// Sets the largest compiled program, in bytes (see
+    /// [`RegexBuilder::size_limit`]).
+    pub fn size_limit(&mut self, bytes: usize) -> &mut RegexSetBuilder {
+        self.b.size_limit = bytes;
+        self
+    }
+
+    /// Sets the deepest nesting of groups and repetitions for every pattern
+    /// (see [`RegexBuilder::nest_limit`]).
+    pub fn nest_limit(&mut self, limit: u32) -> &mut RegexSetBuilder {
+        self.b.nest_limit = limit;
+        self
+    }
+}

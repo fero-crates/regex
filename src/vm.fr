@@ -97,8 +97,8 @@ fn splat(b: u8) -> u64 {
 }
 
 #[inline(always)]
-unsafe fn read_u64(p: *const u8) -> u64 {
-    *(p as *const u64)
+unsafe fn read_u64_le(p: *const u8) -> u64 {
+    u64::from_le(std::ptr::read_unaligned(p as *const u64))
 }
 
 #[inline(always)]
@@ -106,19 +106,26 @@ pub(crate) unsafe fn bytes_eq(a: *const u8, b: *const u8, n: usize) -> bool {
     if n >= 8 {
         let mut k = 0usize;
         while k + 8 <= n {
-            if read_u64(a.add(k)) != read_u64(b.add(k)) {
+            if std::ptr::read_unaligned(a.add(k) as *const u64)
+                != std::ptr::read_unaligned(b.add(k) as *const u64)
+            {
                 return false;
             }
             k += 8;
         }
-        return read_u64(a.add(n - 8)) == read_u64(b.add(n - 8));
+        return std::ptr::read_unaligned(a.add(n - 8) as *const u64)
+            == std::ptr::read_unaligned(b.add(n - 8) as *const u64);
     }
     if n >= 4 {
-        return *(a as *const u32) == *(b as *const u32)
-            && *(a.add(n - 4) as *const u32) == *(b.add(n - 4) as *const u32);
+        return std::ptr::read_unaligned(a as *const u32)
+            == std::ptr::read_unaligned(b as *const u32)
+            && std::ptr::read_unaligned(a.add(n - 4) as *const u32)
+                == std::ptr::read_unaligned(b.add(n - 4) as *const u32);
     }
     if n >= 2 {
-        return *(a as *const u16) == *(b as *const u16) && *a.add(n - 1) == *b.add(n - 1);
+        return std::ptr::read_unaligned(a as *const u16)
+            == std::ptr::read_unaligned(b as *const u16)
+            && *a.add(n - 1) == *b.add(n - 1);
     }
     n == 0 || *a == *b
 }
@@ -134,7 +141,7 @@ pub(crate) fn find_byte(b: &[u8], start: usize, end: usize, needle: u8) -> Optio
     let mut i = start;
     unsafe {
         while i + 8 <= end {
-            let x = read_u64(bp.add(i)) ^ rep;
+            let x = read_u64_le(bp.add(i)) ^ rep;
             let m = x.wrapping_sub(LO_BYTES) & !x & HI_BYTES;
             if m != 0 {
                 return Some(i + (m.trailing_zeros() >> 3) as usize);
@@ -163,7 +170,7 @@ pub(crate) fn find_byte2(b: &[u8], start: usize, end: usize, b0: u8, b1: u8) -> 
     let mut i = start;
     unsafe {
         while i + 8 <= end {
-            let w = read_u64(bp.add(i));
+            let w = read_u64_le(bp.add(i));
             let x0 = w ^ r0;
             let x1 = w ^ r1;
             let m =
@@ -204,7 +211,7 @@ pub(crate) fn find_byte3(
     let mut i = start;
     unsafe {
         while i + 8 <= end {
-            let w = read_u64(bp.add(i));
+            let w = read_u64_le(bp.add(i));
             let x0 = w ^ r0;
             let x1 = w ^ r1;
             let x2 = w ^ r2;
@@ -247,7 +254,7 @@ pub(crate) fn find_ascii_range(
     let mut i = start;
     unsafe {
         while i + 8 <= end {
-            let w = read_u64(bp.add(i));
+            let w = read_u64_le(bp.add(i));
             let w7 = w & ASCII_MASK;
             let ascii = !w & HI_BYTES;
             let ge_lo = w7.wrapping_add(add_lo);
@@ -294,8 +301,8 @@ pub(crate) fn find_bytes(b: &[u8], start: usize, end: usize, needle: &[u8]) -> O
             let rep_first = splat(first);
             let rep_last = splat(last);
             while i <= swar_end {
-                let x1 = read_u64(bp.add(i)) ^ rep_first;
-                let x2 = read_u64(bp.add(i + last_off)) ^ rep_last;
+                let x1 = read_u64_le(bp.add(i)) ^ rep_first;
+                let x2 = read_u64_le(bp.add(i + last_off)) ^ rep_last;
                 let m1 = x1.wrapping_sub(LO_BYTES) & !x1;
                 let m2 = x2.wrapping_sub(LO_BYTES) & !x2;
                 let mut hits = m1 & m2 & HI_BYTES;

@@ -98,36 +98,38 @@ fn splat(b: u8) -> u64 {
 
 #[inline(always)]
 unsafe fn read_u64_le(p: *const u8) -> u64 {
-    u64::from_le(std::ptr::read_unaligned(p as *const u64))
+    u64::from_le(unsafe { std::ptr::read_unaligned(p as *const u64) })
 }
 
 #[inline(always)]
 pub(crate) unsafe fn bytes_eq(a: *const u8, b: *const u8, n: usize) -> bool {
-    if n >= 8 {
-        let mut k = 0usize;
-        while k + 8 <= n {
-            if std::ptr::read_unaligned(a.add(k) as *const u64)
-                != std::ptr::read_unaligned(b.add(k) as *const u64)
-            {
-                return false;
+    unsafe {
+        if n >= 8 {
+            let mut k = 0usize;
+            while k + 8 <= n {
+                if std::ptr::read_unaligned(a.add(k) as *const u64)
+                    != std::ptr::read_unaligned(b.add(k) as *const u64)
+                {
+                    return false;
+                }
+                k += 8;
             }
-            k += 8;
+            return std::ptr::read_unaligned(a.add(n - 8) as *const u64)
+                == std::ptr::read_unaligned(b.add(n - 8) as *const u64);
         }
-        return std::ptr::read_unaligned(a.add(n - 8) as *const u64)
-            == std::ptr::read_unaligned(b.add(n - 8) as *const u64);
+        if n >= 4 {
+            return std::ptr::read_unaligned(a as *const u32)
+                == std::ptr::read_unaligned(b as *const u32)
+                && std::ptr::read_unaligned(a.add(n - 4) as *const u32)
+                    == std::ptr::read_unaligned(b.add(n - 4) as *const u32);
+        }
+        if n >= 2 {
+            return std::ptr::read_unaligned(a as *const u16)
+                == std::ptr::read_unaligned(b as *const u16)
+                && *a.add(n - 1) == *b.add(n - 1);
+        }
+        n == 0 || *a == *b
     }
-    if n >= 4 {
-        return std::ptr::read_unaligned(a as *const u32)
-            == std::ptr::read_unaligned(b as *const u32)
-            && std::ptr::read_unaligned(a.add(n - 4) as *const u32)
-                == std::ptr::read_unaligned(b.add(n - 4) as *const u32);
-    }
-    if n >= 2 {
-        return std::ptr::read_unaligned(a as *const u16)
-            == std::ptr::read_unaligned(b as *const u16)
-            && *a.add(n - 1) == *b.add(n - 1);
-    }
-    n == 0 || *a == *b
 }
 
 /// 8-byte SWAR search for a single byte `needle` in `b[start..end]`.

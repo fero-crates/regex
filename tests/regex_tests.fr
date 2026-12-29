@@ -175,3 +175,78 @@ fn at_methods_utf8_boundary_and_oob() {
     assert!(catch_unwind(|| re.find_at(hay, 1)).is_err());
     assert!(catch_unwind(|| re.captures_at(hay, 1)).is_err());
 }
+
+// A search that starts over inside a run it has already read would need 10^9 steps or more here.
+#[test]
+fn class_run_without_its_end_is_linear() {
+    let cases = [
+        ("[^,]+,", "中".repeat(80_000)),
+        (r"\w+@", "é".repeat(80_000)),
+        (r"[a-z]+9\b", "a".repeat(200_000)),
+        (r"(\w+)=(?:\w+;)", "é=é".repeat(40_000)),
+    ];
+    for (pat, hay) in cases {
+        let re = Regex::new(pat).unwrap();
+        assert!(re.captures(&hay).is_none(), "{}", pat);
+        assert_eq!(re.find_iter(&hay).count(), 0);
+    }
+}
+
+#[test]
+fn long_class_runs_match_where_they_should() {
+    let re = Regex::new(r"(?:x|(\w+)9)[^,]+,\B").unwrap();
+    for n in [1usize, 62, 63, 64, 65, 127, 128, 129, 500] {
+        for m in [1usize, 40, 64, 200] {
+            let hay = format!("-{}9{}-{}, ", "é".repeat(n), "b".repeat(m), "é".repeat(m));
+            let c = re.captures(&hay).unwrap();
+            assert_eq!(c.get(0).unwrap().start(), 1);
+            assert_eq!(c.get(0).unwrap().end(), hay.len() - 1);
+            assert_eq!(c.get(1).unwrap().end(), 1 + 2 * n);
+        }
+    }
+}
+
+#[test]
+fn many_groups_do_not_need_a_table_of_states_and_groups() {
+    // One row for each of the 9000 instructions would be 860 MB.
+    let re = Regex::new(&"()".repeat(3000)).unwrap();
+    assert_eq!(re.captures("a").unwrap().len(), 3001);
+    let re = Regex::new(&"(a)".repeat(2000)).unwrap();
+    let hay = "a".repeat(2000);
+    assert_eq!(re.captures(&hay).unwrap().get(2000).unwrap().start(), 1999);
+    // This one could need 160 GB.
+    assert!(Regex::new(&"(a?)".repeat(100_000)).is_err());
+}
+
+#[test]
+fn repeating_nothing_takes_no_time() {
+    for pat in [
+        "(?:){4000000000}",
+        "(?:){4000000000,}",
+        "(?:a{0}){4000000000}",
+        "(?:(?:){4000000000}){4000000000}b?",
+    ] {
+        assert_eq!(Regex::new(pat).unwrap().find("a").unwrap().end(), 0);
+    }
+}
+
+#[test]
+fn dashes_and_brackets_in_classes() {
+    let all = |pat: &str| -> String {
+        let re = Regex::new(pat).unwrap();
+        re.find_iter("a-/]c1 ^").map(|m| m.as_str()).collect()
+    };
+    // At the start they are literals.
+    assert_eq!(all(r"[--&&\W]"), "-");
+    assert_eq!(all(r"[^--\w]"), "/] ^");
+    assert_eq!(all(r"[--\d]"), "-1");
+    assert_eq!(all("[--c]"), "-c");
+    assert_eq!(all("[]-a]"), "a-]");
+    assert_eq!(all("[^]-a]"), "/c1 ^");
+    assert_eq!(all(r"[\d-]"), "-1");
+    assert_eq!(all(r"(?x)[ ^ \d - ]"), "a/]c ^");
+    // A class is not the start of a range.
+    for pat in [r"[\d-a]", r"[\W-a-c]", r"[a-\d]"] {
+        assert!(Regex::new(pat).is_err(), "{}", pat);
+    }
+}

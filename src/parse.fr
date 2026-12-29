@@ -795,6 +795,7 @@ impl<'a> Parser<'a> {
         let open = self.pos;
         self.pos += 1;
         self.enter(open)?;
+        self.class_space();
         let negated = self.eat('^');
         let mut set = self.parse_class_union(true, open)?;
         loop {
@@ -824,25 +825,48 @@ impl<'a> Parser<'a> {
         Ok(if negated { set.negate() } else { set })
     }
 
-    fn parse_class_union(&mut self, first: bool, open: usize) -> Result<CharSet, Error> {
+    // Whether a '-' that makes a range of the item before it comes next.
+    fn at_range(&mut self) -> bool {
+        if !self.is('-') {
+            return false;
+        }
+        let pos = self.pos;
+        self.pos += 1;
+        self.class_space();
+        let next = self.peek();
+        self.pos = pos;
+        !matches!(next, None | Some(']') | Some('-'))
+    }
+
+    fn parse_class_union(&mut self, opening: bool, open: usize) -> Result<CharSet, Error> {
         let mut set = CharSet::new();
-        let mut first = first;
+        let mut first = opening;
+        self.class_space();
+        // Any number of '-' at the start are literals.
+        while opening && self.eat('-') {
+            set.push('-' as u32, '-' as u32);
+            first = false;
+            self.class_space();
+        }
+        // So is a ']' in the first place.
+        if first && self.eat(']') {
+            set.push(']' as u32, ']' as u32);
+        }
         loop {
             self.class_space();
             let Some(c) = self.peek() else {
                 return self.err("unclosed character class", open, open + 1);
             };
-            if c == ']' && !first {
+            if c == ']' {
                 break;
             }
             let next = self.peek_at(1);
             if (c == '&' && next == Some('&'))
                 || (c == '~' && next == Some('~'))
-                || (c == '-' && next == Some('-') && !first)
+                || (c == '-' && next == Some('-'))
             {
                 break;
             }
-            first = false;
             if c == '[' {
                 if let Some(s) = self.ascii_class()? {
                     set = set.unite(&s);
@@ -857,13 +881,16 @@ impl<'a> Parser<'a> {
                 Esc::Char(c) => c,
                 Esc::Class(s) => {
                     set = set.unite(&s);
+                    self.class_space();
+                    if self.at_range() {
+                        return self.err("invalid character class range", item, self.pos + 1);
+                    }
                     continue;
                 }
                 Esc::Look(_) => return self.err("unrecognized escape sequence", item, self.pos),
             };
             self.class_space();
-            let n1 = self.peek_at(1);
-            if self.is('-') && n1.is_some() && n1 != Some(']') && n1 != Some('-') {
+            if self.at_range() {
                 self.pos += 1;
                 self.class_space();
                 let Esc::Char(hi) = self.class_atom()? else {

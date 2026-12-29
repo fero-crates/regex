@@ -179,6 +179,7 @@ fn at_methods_utf8_boundary_and_oob() {
 // A search that starts over inside a run it has already read would need 10^9 steps or more here.
 #[test]
 fn class_run_without_its_end_is_linear() {
+    let start = std::time::Instant::now();
     let cases = [
         ("[^,]+,", "中".repeat(80_000)),
         (r"\w+@", "é".repeat(80_000)),
@@ -190,6 +191,8 @@ fn class_run_without_its_end_is_linear() {
         assert!(re.captures(&hay).is_none(), "{}", pat);
         assert_eq!(re.find_iter(&hay).count(), 0);
     }
+    // Some milliseconds when linear.
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }
 
 #[test]
@@ -220,6 +223,7 @@ fn many_groups_do_not_need_a_table_of_states_and_groups() {
 
 #[test]
 fn repeating_nothing_takes_no_time() {
+    let start = std::time::Instant::now();
     for pat in [
         "(?:){4000000000}",
         "(?:){4000000000,}",
@@ -228,6 +232,7 @@ fn repeating_nothing_takes_no_time() {
     ] {
         assert_eq!(Regex::new(pat).unwrap().find("a").unwrap().end(), 0);
     }
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }
 
 #[test]

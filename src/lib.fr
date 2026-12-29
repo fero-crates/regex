@@ -424,6 +424,9 @@ impl RegexBuilder {
     }
 
     /// Sets the largest compiled program, in bytes (10 MiB by default).
+    ///
+    /// Patterns with so many groups that a search could need more than 100 times this for the
+    /// positions of the captures are refused as well.
     pub fn size_limit(&mut self, bytes: usize) -> &mut RegexBuilder {
         self.size_limit = bytes;
         self
@@ -660,8 +663,7 @@ impl Regex {
             let r = c.vm.exec(
                 p,
                 b,
-                search_start,
-                b.len(),
+                search_start..b.len(),
                 false,
                 c.slots.as_mut_slice(),
                 false,
@@ -737,8 +739,7 @@ impl Regex {
         let r = c.vm.exec(
             p,
             b,
-            search_start,
-            b.len(),
+            search_start..b.len(),
             false,
             c.slots.as_mut_slice(),
             false,
@@ -757,7 +758,7 @@ impl Regex {
         let ok = if p.bt_count * (e - s + 1) <= vm::MAX_VISITED {
             c.bt.exec(p, b, s, e, slots.as_mut_slice())
         } else {
-            c.vm.exec(p, b, s, e, true, slots.as_mut_slice(), false)
+            c.vm.exec(p, b, s..e, true, slots.as_mut_slice(), false)
                 .is_some()
         };
         let sl = slots.as_mut_slice();
@@ -893,8 +894,7 @@ impl Regex {
         c.vm.exec(
             p,
             b,
-            search_start,
-            b.len(),
+            search_start..b.len(),
             false,
             c.slots.as_mut_slice(),
             true,
@@ -943,8 +943,7 @@ impl Regex {
         c.vm.exec(
             &self.inner.prog,
             b,
-            start,
-            b.len(),
+            start..b.len(),
             false,
             c.slots.as_mut_slice(),
             true,

@@ -358,26 +358,46 @@ pub(crate) fn skip(prog: &Prog, b: &[u8], at: usize, end: usize) -> Option<usize
     }
 }
 
-// A sparse set of program counters, with capture slots for each.
+// A sparse set of program counters, with a row of capture slots for each that waits for a
+// character or matches.
 struct Threads {
     sparse: Vec<usize>,
     dense: Vec<usize>,
     n: usize,
+    /// The row of the program counter in `dense` at the same index.
+    row: Vec<usize>,
+    rows: usize,
+    /// Grows to the number of rows that were in use at one time.
     caps: Vec<usize>,
 }
 
 impl Threads {
-    fn new(ninsts: usize, nslots: usize) -> Threads {
-        let mut t = Threads {
-            sparse: Vec::new(),
-            dense: Vec::new(),
+    fn new(ninsts: usize) -> Threads {
+        Threads {
+            sparse: vec![0; ninsts],
+            dense: vec![0; ninsts],
             n: 0,
+            row: vec![0; ninsts],
+            rows: 0,
             caps: Vec::new(),
-        };
-        t.sparse.resize(ninsts, 0);
-        t.dense.resize(ninsts, 0);
-        t.caps.resize(ninsts * nslots, NONE);
-        t
+        }
+    }
+
+    fn clear(&mut self) {
+        self.n = 0;
+        self.rows = 0;
+    }
+
+    /// Stores the slots of the program counter inserted last.
+    #[inline]
+    fn save(&mut self, slots: &[usize]) {
+        let base = self.rows * slots.len();
+        self.row[self.n - 1] = base;
+        self.rows += 1;
+        if self.caps.len() < base + slots.len() {
+            self.caps.resize((base + slots.len()) * 2, NONE);
+        }
+        self.caps[base..base + slots.len()].copy_from_slice(slots);
     }
 
     fn contains(&self, pc: usize) -> bool {
@@ -411,8 +431,8 @@ impl PikeVM {
     pub(crate) fn new(prog: &Prog) -> PikeVM {
         let n = prog.insts.len();
         PikeVM {
-            clist: Threads::new(n, prog.nslots),
-            nlist: Threads::new(n, prog.nslots),
+            clist: Threads::new(n),
+            nlist: Threads::new(n),
             stack: Vec::new(),
             scratch: {
                 let mut v = Vec::new();
@@ -463,8 +483,7 @@ impl PikeVM {
                     Inst::Fail => break,
                     _ => {
                         if ns > 0 {
-                            let base = pc * ns;
-                            self.nlist.caps[base..base + ns].copy_from_slice(&self.scratch[..ns]);
+                            self.nlist.save(&self.scratch[..ns]);
                         }
                         break;
                     }
@@ -475,31 +494,31 @@ impl PikeVM {
 
     fn swap(&mut self) {
         std::mem::swap(&mut self.clist, &mut self.nlist);
-        self.nlist.n = 0;
+        self.nlist.clear();
     }
 
-    /// Searches b[start..end] for the leftmost-first match (starting at
-    /// start if anchored), filling slots (as many as given). With earliest,
+    /// Searches b[range] for the leftmost-first match (starting at
+    /// its start if anchored), filling slots (as many as given). With earliest,
     /// stops at the first match state reached: slots then hold nothing
     /// useful but the returned end. Returns the match end.
     pub(crate) fn exec(
         &mut self,
         prog: &Prog,
         b: &[u8],
-        start: usize,
-        end: usize,
+        range: std::ops::Range<usize>,
         anchored: bool,
         slots: &mut [usize],
         earliest: bool,
     ) -> Option<usize> {
+        let (start, end) = (range.start, range.end);
         let anchored = anchored || prog.anchored;
         if prog.anchored && start > 0 {
             return None;
         }
         self.nslots = slots.len();
         let ns = self.nslots;
-        self.clist.n = 0;
-        self.nlist.n = 0;
+        self.clist.clear();
+        self.nlist.clear();
         let mut matched: Option<usize> = None;
         let mut at = start;
         loop {
@@ -528,10 +547,11 @@ impl PikeVM {
             } else {
                 (u32::MAX, 0)
             };
-            self.nlist.n = 0;
+            self.nlist.clear();
             let mut i = 0;
             while i < self.clist.n {
                 let pc = self.clist.dense[i];
+                let base = self.clist.row[i];
                 i += 1;
                 let ok = match prog.insts[pc] {
                     Inst::Char(x) => c == x,
@@ -542,7 +562,6 @@ impl PikeVM {
                         if earliest {
                             return Some(at);
                         }
-                        let base = pc * ns;
                         slots[..ns].copy_from_slice(&self.clist.caps[base..base + ns]);
                         matched = Some(at);
                         // Lower-priority threads lose to this match.
@@ -551,7 +570,6 @@ impl PikeVM {
                     _ => false,
                 };
                 if ok {
-                    let base = pc * ns;
                     self.scratch[..ns].copy_from_slice(&self.clist.caps[base..base + ns]);
                     self.add(prog, b, pc + 1, at + w);
                 }
@@ -576,8 +594,8 @@ impl PikeVM {
         earliest: bool,
     ) {
         self.nslots = 0;
-        self.clist.n = 0;
-        self.nlist.n = 0;
+        self.clist.clear();
+        self.nlist.clear();
         let end = b.len();
         let mut left = matched.len();
         let mut at = start;
@@ -598,7 +616,7 @@ impl PikeVM {
             } else {
                 (u32::MAX, 0)
             };
-            self.nlist.n = 0;
+            self.nlist.clear();
             let mut i = 0;
             while i < self.clist.n {
                 let pc = self.clist.dense[i];
@@ -638,6 +656,10 @@ impl PikeVM {
 pub(crate) struct Backtrack {
     jobs: Vec<Frame2>,
     visited: Vec<u64>,
+    /// For each possessive loop, the blocks of 64 bytes that a run of it went into from the
+    /// block before. Another run that comes to the same place would end where the first did,
+    /// which has been tried already.
+    entered: Vec<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -654,6 +676,7 @@ impl Backtrack {
         Backtrack {
             jobs: Vec::new(),
             visited: Vec::new(),
+            entered: Vec::new(),
         }
     }
 
@@ -668,7 +691,7 @@ impl Backtrack {
         end: usize,
         slots: &mut [usize],
     ) -> bool {
-        self.reset_visited(prog.bt_count, end - start + 1);
+        self.reset_visited(prog, end - start + 1);
         for s in 0..slots.len() {
             slots[s] = NONE;
         }
@@ -688,7 +711,7 @@ impl Backtrack {
         if prog.anchored && start > 0 {
             return false;
         }
-        self.reset_visited(prog.bt_count, end - start + 1);
+        self.reset_visited(prog, end - start + 1);
         for s in 0..slots.len() {
             slots[s] = NONE;
         }
@@ -716,8 +739,11 @@ impl Backtrack {
         false
     }
 
-    fn reset_visited(&mut self, nslots: usize, width: usize) {
-        let words = (nslots * width + 63) / 64;
+    fn reset_visited(&mut self, prog: &Prog, width: usize) {
+        self.entered.clear();
+        self.entered
+            .resize((prog.loop_count * (width / 64 + 1) + 63) / 64, 0);
+        let words = (prog.bt_count * width + 63) / 64;
         if self.visited.len() < words {
             self.visited.resize(words, 0);
         }
@@ -748,7 +774,7 @@ impl Backtrack {
         let mut touched = false;
         self.jobs.clear();
         self.jobs.push(Frame2::Explore(prog.start, start));
-        while let Some(job) = self.jobs.pop() {
+        'jobs: while let Some(job) = self.jobs.pop() {
             let (mut pc, mut at) = match job {
                 Frame2::Explore(pc, at) => (pc, at),
                 Frame2::Restore(slot, v) => {
@@ -812,20 +838,33 @@ impl Backtrack {
                             at += w;
                         }
                         if binfo & BT_POSSESSIVE_BIT != 0 {
-                            while at < end {
-                                let cb = unsafe { *bp.add(at) };
-                                if cb < 0x80 {
-                                    if !cls.contains_ascii(cb) {
-                                        break;
+                            let id = unsafe { *sp.add(pc + 1) } as usize;
+                            'run: loop {
+                                let stop = (base + ((at - base) | 63) + 1).min(end);
+                                while at < stop {
+                                    let cb = unsafe { *bp.add(at) };
+                                    if cb < 0x80 {
+                                        if !cls.contains_ascii(cb) {
+                                            break 'run;
+                                        }
+                                        at += 1;
+                                    } else {
+                                        let (c, w) = decode(b, at);
+                                        if !cls.contains(c) {
+                                            break 'run;
+                                        }
+                                        at += w;
                                     }
-                                    at += 1;
-                                } else {
-                                    let (c, w) = decode(b, at);
-                                    if !cls.contains(c) {
-                                        break;
-                                    }
-                                    at += w;
                                 }
+                                if at >= end {
+                                    break;
+                                }
+                                let key = id * (width / 64 + 1) + ((at - base) >> 6);
+                                let bit = 1u64 << (key & 63);
+                                if self.entered[key >> 6] & bit != 0 {
+                                    continue 'jobs;
+                                }
+                                self.entered[key >> 6] |= bit;
                             }
                             pc += 2;
                         } else {

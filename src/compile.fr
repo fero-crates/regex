@@ -140,6 +140,9 @@ pub(crate) struct Prog {
     pub(crate) bt_slot: Vec<u32>,
     /// Number of instructions with a visited-bitset slot.
     pub(crate) bt_count: usize,
+    /// Number of possessive loops. The `Split` of each, which is never run, has the number of
+    /// its loop in `bt_slot`.
+    pub(crate) loop_count: usize,
     /// \w, for Unicode word boundaries.
     pub(crate) word: CharSet,
     /// Approximate heap size in bytes.
@@ -155,6 +158,9 @@ struct Compiler {
 }
 
 const INST_SIZE: usize = 24;
+
+/// A search may use this many times the size limit for the positions of captures.
+const CAPTURE_FACTOR: usize = 100;
 
 impl Compiler {
     fn emit(&mut self, i: Inst) -> Result<usize, Error> {
@@ -254,6 +260,9 @@ impl Compiler {
             }
             for _ in 1..min {
                 self.body(h, &mut frag)?;
+                if is_empty(&frag) {
+                    break;
+                }
             }
             let l = self.pc();
             self.body(h, &mut frag)?;
@@ -265,6 +274,10 @@ impl Compiler {
         let mut k = 0;
         while k < min {
             self.body(h, &mut frag)?;
+            if is_empty(&frag) {
+                // More copies of nothing change nothing, and do not count against the limit.
+                return Ok(());
+            }
             k += 1;
         }
         let mut splits: Vec<usize> = Vec::new();
@@ -334,6 +347,11 @@ impl Compiler {
     }
 }
 
+// Whether a compiled body has no instructions.
+fn is_empty(frag: &Option<(usize, usize)>) -> bool {
+    matches!(frag, Some((from, to)) if from == to)
+}
+
 /// Compiles the patterns (one for a Regex, several for a RegexSet; ncap
 /// groups each, counting group 0) within limit bytes.
 pub(crate) fn compile(hirs: &[Hir], ncap: usize, limit: usize) -> Result<Prog, Error> {
@@ -373,6 +391,7 @@ pub(crate) fn compile(hirs: &[Hir], ncap: usize, limit: usize) -> Result<Prog, E
         first_scan: FirstScan::Any,
         bt_slot: Vec::new(),
         bt_count: 0,
+        loop_count: 0,
         word: if c.has_word {
             class::word(true)
         } else {
@@ -517,9 +536,30 @@ pub(crate) fn compile(hirs: &[Hir], ncap: usize, limit: usize) -> Result<Prog, E
             }
         }
     }
+    // What a search may need for captures: a row of slots for each state that can be live, in
+    // two lists. The rows are made as they are needed, this keeps the worst case in bounds.
+    let states = prog
+        .insts
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                Inst::Char(_) | Inst::Class(_) | Inst::Any | Inst::AnyNoNL | Inst::Match(_)
+            )
+        })
+        .count();
+    if ncap > 1 && states.saturating_mul(prog.nslots * 16) / CAPTURE_FACTOR > limit {
+        return Err(Error::CompiledTooBig(limit));
+    }
     prog.bt_slot.resize(ninsts, BT_NO_SLOT);
     let mut bt_count: usize = 0;
+    let mut loop_count: usize = 0;
     for pc in 0..ninsts {
+        if pc > 0 && possessive[pc - 1] {
+            prog.bt_slot[pc] = loop_count as u32;
+            loop_count += 1;
+            continue;
+        }
         if pc == prog.start || indeg[pc] >= 2 {
             prog.bt_slot[pc] = bt_count as u32;
             bt_count += 1;
@@ -529,6 +569,7 @@ pub(crate) fn compile(hirs: &[Hir], ncap: usize, limit: usize) -> Result<Prog, E
         }
     }
     prog.bt_count = bt_count;
+    prog.loop_count = loop_count;
     Ok(prog)
 }
 

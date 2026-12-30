@@ -424,7 +424,7 @@ pub(crate) fn compile(hirs: &[Hir], ncap: usize, limit: usize) -> Result<Prog, E
         }
         if best_lit.len() >= 2 && best_lit.len() > prog.prefix.len() {
             prog.req_lit.extend_from_slice(best_lit.as_bytes());
-        } else if prog.prefix.len() >= 1 {
+        } else if !prog.prefix.is_empty() {
             prog.req_lit.extend_from_slice(prog.prefix.as_slice());
         }
         let mut has_look = false;
